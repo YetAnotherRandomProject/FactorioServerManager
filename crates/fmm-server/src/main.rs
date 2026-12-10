@@ -1,4 +1,4 @@
-//! Serveur manager Factorio (voir docs/server-manager/PLAN.md).
+//! Serveur manager Factorio (voir docs/PLAN.md).
 //!
 //! Ne vise que Linux (service systemd ou conteneur Docker) : il n'existe pas de serveur
 //! headless officiel pour Windows. Sous Windows, le binaire compile en stub pour que
@@ -52,7 +52,7 @@ async fn main() -> anyhow::Result<()> {
 fn main() {
     eprintln!(
         "fmm-server {} : plateforme non supportée. Sous Windows, utilisez l'image Docker \
-         (Docker Desktop) : voir docs/server-manager/PLAN.md.",
+         (Docker Desktop) : voir docs/PLAN.md.",
         env!("CARGO_PKG_VERSION")
     );
     std::process::exit(1);

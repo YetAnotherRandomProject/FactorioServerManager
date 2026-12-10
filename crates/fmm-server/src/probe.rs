@@ -4,7 +4,7 @@
 //! Le manager écoute un socket Unix dans le dossier de la partie ; la sonde s'y connecte et envoie
 //! un event par ligne JSON (`{"ev": "...", "t": ms, ...}`). Les events sont publiés sur
 //! `Game::events` pour qui veut s'y abonner ; seuls l'annonce de la sonde et les pertes d'events
-//! vont dans le journal de la partie. Voir docs/server-manager/PROBE.md.
+//! vont dans le journal de la partie. Voir docs/PROBE.md.
 
 use crate::state::App;
 use serde_json::Value;

@@ -13,7 +13,7 @@ FROM rust:1-bookworm AS server
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-# Seuls fmm-core, fmm-server et la sonde sont compilés (pas l'app de bureau ni Slint).
+# Seuls fmm-core, fmm-server et la sonde sont compilés (pas l’interface web, construite à part).
 RUN cargo build --release --locked -p fmm-server -p fmm-probe
 
 # trixie : glibc 2.41, requise par le headless arm64 2.1 (>= 2.38, voir tools/spike/RESULTS.md).

@@ -1,53 +1,47 @@
-# Factorio Mod Manager
+# Factorio Server Manager
 
-Gestionnaire de mods et de modpacks pour Factorio, en Rust avec une interface native [Slint](https://slint.dev).
+Serveur manager pour Factorio : il fait tourner le serveur headless officiel et l'administre depuis une
+interface web. Linux et Docker uniquement (il n'existe pas de headless Windows).
 
-## Fonctionnalités
+- **Saves** : upload, analyse des mods et versions, activation, renommage, sauvegardes planifiées et restauration.
+- **Mods et modpacks** : téléchargement depuis le portail, mises à jour (y compris pendant la partie), réglages des mods, DLC et mods intégrés.
+- **Headless** : installation et migration des versions de Factorio, réglages du serveur modifiables à chaud.
+- **Console et joueurs** : RCON, journal en direct, listes d'admins, de bannis et blanche, métriques.
+- **Sonde native** (`fmm-probe`) : les events du jeu (217 sur 227) sans aucun mod, les succès Steam restent actifs. Voir [docs/PROBE.md](docs/PROBE.md).
+- **Notifications Discord**.
+- **Mod manager de bureau** : l'application [FactorioModManager](https://github.com/YetAnotherRandomProject/FactorioModManager) récupère les mods de la partie en cours depuis ce serveur.
 
-- **Bibliothèque** : tous les mods du dépôt avec icône et description courte ; fiche détaillée (versions, modpacks qui les utilisent, dépendances, description).
-- **Recherche sur le portail** : filtres par catégorie et version de Factorio ; choix des dépendances à télécharger (obligatoires toujours incluses, recommandées / optionnelles / optionnelles cachées au choix).
-- **Dépôt multi-versions** : chaque version téléchargée est conservée, un modpack peut figer une version pendant qu'un autre passe à la suivante (rollback possible).
-- **Modpacks** : plusieurs modpacks actifs en même temps, création depuis un mod de la catégorie « modpack », ajout de mods depuis la vue du pack, DLC par pack, réglages des mods (`mod-settings.dat`), sauvegardes liées, création depuis une sauvegarde (mods et versions lus dans le fichier, ou modpack identique retrouvé), export / import (`.fmpack`).
-- **Conflits** : si deux modpacks actifs demandent des versions différentes d'un mod, l'application demande laquelle charger.
-- **Deux modes d'application** : synchroniser le dossier `mods/` de Factorio (avec aperçu et sauvegarde de `mod-list.json`) ou lancer le jeu avec un dossier de mods dédié (`--mod-directory`).
-- **Mises à jour** : vérification régulière des mods (intervalle réglable), « Tout mettre à jour » avec le changelog de chaque mod (lu dans les versions déjà téléchargées quand c'est possible, limité aux versions concernées, changements importants surlignés ; changelog complet consultable) et les nouvelles dépendances (obligatoires ajoutées d'office, optionnelles au choix) ; les modpacks suivent la dernière version sauf version fixée à la main. Mise à jour d'un seul modpack avec aperçu, et retour à l'état précédent. Mise à jour automatique de l'application depuis les releases GitHub.
-- **Bibliothèque** : recherche par ID, nom, modpack et auteur (avec l'endroit trouvé), filtres (actifs, non utilisés, mises à jour, incompatibles), tri (nom, téléchargement, taille, dernière mise à jour), nettoyage des anciennes versions inutilisées avec la place libérée.
-- **Fiabilité** : SHA1 vérifié et nouvel essai automatique des téléchargements, sauvegarde de `mod-list.json` et `mod-settings.dat` à chaque synchronisation, journal consultable dans l'app.
-- **Confort** : `Ctrl+F` (filtre), `Échap` (fermer), `Suppr` (supprimer la sélection), glisser-déposer de zips de mods ou de `.fmpack`, icône dans la zone de notification (Windows) pour lancer le jeu avec les modpacks actifs.
+## Lancer avec Docker
 
-Les identifiants du portail sont lus depuis `player-data.json` (connexion au portail faite dans le jeu), ou saisis dans les paramètres.
+```sh
+docker run -d -p 8080:8080 -p 34197:34197/udp -v fmm-data:/data ocelus/fmm-server
+```
 
-## Installation
+Ou `docker compose -f deploy/compose.yaml up -d` depuis ce dépôt. L'interface est sur le port 8080 ; un
+reverse proxy HTTPS est conseillé si elle est exposée sur Internet. `deploy/compose.dokploy.yaml` sert au
+déploiement Dokploy.
 
-Télécharger l'installateur de la [dernière release](https://github.com/YetAnotherRandomProject/FactorioModManager/releases/latest) :
+## Structure
 
-| Plateforme | Fichier | Mise à jour automatique |
-|---|---|---|
-| Windows | `*_x64-setup.exe` (installation par utilisateur, sans droits admin) | oui |
-| Linux | `*.AppImage` (ou `*.deb`) | oui pour l'AppImage |
-| macOS | `*_aarch64.dmg` / `*_x64.dmg` | téléchargement + ouverture de l'image |
+- `crates/fmm-server` : le serveur (API HTTP, gestion de la partie) ;
+- `crates/fmm-probe` : la sonde native chargée dans le headless (`LD_PRELOAD`) ;
+- `crates/fmm-core` : versions, lecture des saves, portail de mods, dépôt de mods ;
+- `web` : l'interface d'administration (SvelteKit) ;
+- `deploy` : Dockerfile et fichiers compose ;
+- `docs` : plan, sonde, events ; `tools` : générateur des données de la sonde et spike.
 
 ## Développement
 
-Le dépôt est un workspace Cargo :
-
-- `crates/fmm-desktop` : l'application de bureau (paquet `factorio-mod-manager`) ;
-- `crates/fmm-server` : le serveur manager, en cours de développement (Linux et Docker uniquement, voir [le plan](docs/server-manager/PLAN.md)).
-
-À la racine, `cargo run`, `cargo build` et `cargo test` ne visent que l'application de bureau.
+Le serveur ne compile réellement que sous Linux ; sous Windows, utiliser Docker :
 
 ```sh
-cargo run            # lancer l'application
-cargo test           # tests unitaires
-cargo test -- --ignored download_real_mod   # test réseau (identifiants Factorio requis)
+cargo test --workspace                          # Linux
+cd web && npm ci && npm run dev                 # interface web
+docker build -f deploy/Dockerfile -t fmm-server .
 ```
-
-Sous Linux : `libfontconfig1-dev libxkbcommon-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev`.
-
-Installateur local : `cargo install cargo-packager --locked`, puis `cargo build --release` et `cargo packager -p factorio-mod-manager --release`.
 
 ## Publier une version
 
-1. Mettre à jour `version` dans la section `[workspace.package]` du `Cargo.toml` racine (et `Cargo.lock` via `cargo build`), commiter.
-2. `git tag v0.2.0 && git push origin v0.2.0`.
-3. Le workflow **Release** construit les installateurs et publie la release ; les applications installées la proposent au prochain contrôle.
+1. Mettre à jour `version` dans `[workspace.package]` du `Cargo.toml` racine (et `Cargo.lock`), commiter.
+2. `git tag vX.Y.Z && git push origin vX.Y.Z` : le workflow **Docker** publie l'image `X.Y.Z` et `X.Y`
+   (amd64 et arm64). Chaque push sur `master` publie `latest`.

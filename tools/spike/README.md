@@ -1,7 +1,7 @@
 # Spike headless (étape 0 du plan serveur manager)
 
 Scripts qui vérifient sur un vrai serveur headless Factorio les hypothèses de
-`docs/server-manager/PLAN.md`, et qui figent des fixtures dans `fixtures/<sujet>/`.
+`docs/PLAN.md`, et qui figent des fixtures dans `fixtures/<sujet>/`.
 
 ## Lancer
 

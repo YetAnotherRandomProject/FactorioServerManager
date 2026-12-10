@@ -1,8 +1,7 @@
-//! Code commun à l'application de bureau et au serveur manager : versions, lecture des
-//! sauvegardes, client du portail de mods, dépôt de mods.
+//! Code commun du serveur manager : versions, lecture des sauvegardes, client du portail de mods,
+//! dépôt de mods. Repris du mod manager de bureau (dépôt FactorioModManager), dont il est désormais indépendant.
 
 pub mod changelog;
-pub mod manager;
 pub mod portal;
 pub mod ptree;
 pub mod savefile;

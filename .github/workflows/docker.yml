@@ -12,7 +12,7 @@ name: Docker
 
 on:
   push:
-    branches: [master, server-manager]
+    branches: [master]
     tags: ["v*"]
   workflow_dispatch:
 

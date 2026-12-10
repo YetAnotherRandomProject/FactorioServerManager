@@ -7,7 +7,7 @@
 //! JSON chacun, sur le socket Unix que le manager écoute (`FMM_PROBE_SOCKET`).
 //!
 //! Sans `FMM_PROBE_SOCKET`, hors du binaire `factorio` ou si un symbole manque, elle ne fait rien
-//! et le jeu démarre normalement. Voir docs/server-manager/PROBE.md.
+//! et le jeu démarre normalement. Voir docs/PROBE.md.
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod hook;

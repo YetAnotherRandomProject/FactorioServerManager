@@ -1,6 +1,6 @@
 # Interface web du serveur manager (maquette cliquable)
 
-Maquette de l'interface d'administration de `fmm-server` (voir `docs/server-manager/PLAN.md` §6).
+Maquette de l'interface d'administration de `fmm-server` (voir `docs/PLAN.md` §6).
 Aucun backend : toutes les données sont fictives, les actions simulent leur effet (état local,
 toasts, faux délais, fausse progression) et **rien n'appelle le réseau**. Elle deviendra la base
 de l'étape 20 (branchement sur l'API `/api/v1`).

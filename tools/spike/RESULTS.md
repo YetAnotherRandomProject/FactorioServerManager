@@ -1,7 +1,7 @@
 # Résultats du spike headless (étape 0)
 
 Ce fichier résume ce que le spike a vérifié sur un vrai serveur headless Factorio, point par point,
-avec la preuve et l'effet sur `docs/server-manager/PLAN.md`. Les chemins de preuve sont relatifs à
+avec la preuve et l'effet sur `docs/PLAN.md`. Les chemins de preuve sont relatifs à
 `tools/spike/`. Le mode d'emploi détaillé des scripts est dans `README.md`.
 
 Statuts :

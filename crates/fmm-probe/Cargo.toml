@@ -5,7 +5,6 @@ edition.workspace = true
 description = "Sonde chargée dans le headless Factorio (LD_PRELOAD) : relaie les events du jeu au manager"
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 
 [lib]
 crate-type = ["cdylib"]
