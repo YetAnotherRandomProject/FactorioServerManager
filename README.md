@@ -25,12 +25,17 @@ déploiement Dokploy.
 
 - `crates/fmm-server` : le serveur (API HTTP, gestion de la partie) ;
 - `crates/fmm-probe` : la sonde native chargée dans le headless (`LD_PRELOAD`) ;
-- `crates/fmm-core` : versions, lecture des saves, portail de mods, dépôt de mods ;
+- `crates/fmm-core` : sous-module [fmm-core](https://github.com/YetAnotherRandomProject/fmm-core) (versions, saves, portail de mods, dépôt de mods), partagé avec le mod manager ;
 - `web` : l'interface d'administration (SvelteKit) ;
 - `deploy` : Dockerfile et fichiers compose ;
 - `docs` : plan, sonde, events ; `tools` : générateur des données de la sonde et spike.
 
 ## Développement
+
+`crates/fmm-core` est le sous-module Git [fmm-core](https://github.com/YetAnotherRandomProject/fmm-core), partagé avec l'autre projet. Cloner avec
+`git clone --recurse-submodules`, ou lancer `git submodule update --init` dans un clone existant.
+Une modification de fmm-core se commite et se pousse dans le sous-module, puis on commite le
+nouveau pointeur ici.
 
 Le serveur ne compile réellement que sous Linux ; sous Windows, utiliser Docker :
 
