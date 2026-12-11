@@ -278,6 +278,16 @@ fn player_seen(app: &App, name: &str, joined: bool) {
     });
 }
 
+/// « 2026-12-07 10:00:00 [CHAT] Alice: salut » -> (Alice, salut). Ignore le serveur (`<server>`).
+fn chat_line(line: &str) -> Option<(String, String)> {
+    let rest = line.split("[CHAT]").nth(1)?.trim_start();
+    let (player, message) = rest.split_once(": ")?;
+    if player.starts_with('<') || player.contains(' ') {
+        return None;
+    }
+    Some((player.to_string(), message.trim_end().to_string()))
+}
+
 /// « 2026-12-07 10:00:00 [JOIN] Alice joined the game » -> Alice
 fn player_after(line: &str, tag: &str) -> Option<String> {
     let rest = line.split(tag).nth(1)?.trim();
@@ -375,11 +385,18 @@ pub async fn start(app: &App, l: Launch) -> Result<()> {
                     && let Some(p) = player_after(&line, "[JOIN]")
                 {
                     crate::notify::send(&app, "players", &[("detail", &format!("{p} ➜"))]);
+                    crate::plugins::emit(&app, "manager.player_joined", serde_json::json!({ "player": p }));
                 }
                 if kind == "leave"
                     && let Some(p) = player_after(&line, "[LEAVE]")
                 {
                     crate::notify::send(&app, "players", &[("detail", &format!("{p} ⬅"))]);
+                    crate::plugins::emit(&app, "manager.player_left", serde_json::json!({ "player": p }));
+                }
+                if kind == "chat"
+                    && let Some((player, message)) = chat_line(&line)
+                {
+                    crate::plugins::chat(&app, &player, &message);
                 }
                 let started = {
                     let mut st = app.game.state.lock().unwrap();
@@ -625,6 +642,13 @@ mod tests {
         assert_eq!(mask_password("2026 [CHAT] <server>: /config set password abc def".into()), "2026 [CHAT] <server>: /config set password ***");
         assert_eq!(mask_password("> /config set password".into()), "> /config set password");
         assert_eq!(mask_password("Server password changed.".into()), "Server password changed.");
+    }
+
+    #[test]
+    fn parses_chat() {
+        assert_eq!(chat_line("2026-12-11 10:00:00 [CHAT] Alice: !stats moi"), Some(("Alice".into(), "!stats moi".into())));
+        assert_eq!(chat_line("2026-12-11 10:00:00 [CHAT] <server>: coucou"), None);
+        assert_eq!(chat_line("2026-12-11 10:00:00 [JOIN] Alice joined the game"), None);
     }
 
     #[test]

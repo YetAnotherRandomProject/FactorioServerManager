@@ -297,8 +297,18 @@ async fn game_start(State(app): State<App>, u: User, Json(b): Json<StartBody>) -
     Ok(Json(status_json(&app)))
 }
 
+/// Hook `manager.before_stop` : un plugin peut refuser l'arrêt demandé depuis l'interface.
+async fn before_stop(app: &App, restart: bool) -> Result<(), ApiError> {
+    let save = app.game.state().save_id.map(|id| crate::notify::save_name(app, &id)).unwrap_or_default();
+    match crate::plugins::hook(app, "manager.before_stop", json!({ "save": save, "restart": restart })).await {
+        Some(reason) => Err(ApiError::conflict(format!("refusé par le plugin {reason}"))),
+        None => Ok(()),
+    }
+}
+
 async fn game_stop(State(app): State<App>, u: User) -> ApiResult {
     u.require(Role::Moderator)?;
+    before_stop(&app, false).await?;
     game::stop(&app).map_err(|e| ApiError::conflict(e.to_string()))?;
     app.audit(Some(&u.0.username), "server.stop", "", json!({}));
     Ok(Json(status_json(&app)))
@@ -308,6 +318,7 @@ async fn game_restart(State(app): State<App>, u: User) -> ApiResult {
     u.require(Role::Moderator)?;
     let save_id = app.game.state().save_id.ok_or_else(|| ApiError::conflict("aucune partie en cours"))?;
     let _ = save_id;
+    before_stop(&app, true).await?;
     app.audit(Some(&u.0.username), "server.restart", "", json!({}));
     restart_game(&app)?;
     Ok(Json(status_json(&app)))
@@ -1293,6 +1304,7 @@ pub fn router(app: App) -> Router {
         .route("/jobs", get(jobs))
         .merge(crate::extra::routes())
         .merge(crate::modinfo::routes())
+        .merge(crate::plugins::routes())
         .fallback(|| async { ApiError::not_found("route") })
         .with_state(app.clone());
     let web = ServeDir::new(&app.cfg.web).fallback(ServeFile::new(app.cfg.web.join("index.html")));
@@ -1321,6 +1333,7 @@ pub async fn serve(app: App) -> anyhow::Result<()> {
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 }
             }
+            crate::plugins::stop_all(&shutdown_app).await;
         })
         .await?;
     Ok(())

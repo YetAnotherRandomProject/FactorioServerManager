@@ -87,6 +87,11 @@ fn post(url: &str, event: &str, title: &str, text: &str) -> Result<()> {
 
 /// Envoie la notification `event` si elle est activée (en arrière-plan, erreurs journalisées).
 pub fn send(app: &App, event: &str, vars: &[(&str, &str)]) {
+    // Les arrivées et départs sont publiés à part (manager.player_joined / player_left).
+    if event != "players" && event != "test" {
+        let data: serde_json::Map<String, serde_json::Value> = vars.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
+        crate::plugins::emit(app, &format!("manager.{event}"), serde_json::Value::Object(data));
+    }
     let (url, locale, on, server) = {
         let db = app.db();
         let d = &db.settings.discord;

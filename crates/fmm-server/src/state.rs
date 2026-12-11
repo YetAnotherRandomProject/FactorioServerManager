@@ -373,6 +373,8 @@ pub struct Db {
     /// Joueurs vus sur le serveur.
     pub players: BTreeMap<String, PlayerRec>,
     pub lists: PlayerLists,
+    /// Plugins installés (voir docs/PLUGINS.md).
+    pub plugins: BTreeMap<String, crate::plugins::PluginRec>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -443,6 +445,7 @@ pub struct Inner {
     pub setup_token: Mutex<Option<String>>,
     pub game: Game,
     pub jobs: Jobs,
+    pub plugins: crate::plugins::Host,
 }
 
 pub type App = Arc<Inner>;
@@ -479,6 +482,7 @@ pub fn load(cfg: Config) -> Result<App> {
             setup_token: Mutex::new(setup_token),
             game: Game::new(),
             jobs: Jobs::default(),
+            plugins: crate::plugins::Host::new(),
         }))
     }
 }
