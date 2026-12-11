@@ -2,6 +2,7 @@
 //! L'exécution et le protocole JSON-RPC sont dans `host.rs`. Voir docs/PLUGINS.md.
 
 mod host;
+mod web;
 
 pub use host::{Host, chat, emit, hook, start_all, stop_all};
 
@@ -505,6 +506,9 @@ pub fn routes() -> Router<App> {
         .route("/plugins/{id}/disable", post(disable))
         .route("/plugins/{id}/settings", put(settings_put))
         .route("/plugins/{id}/logs", get(logs))
+        .route("/ext/{id}", axum::routing::any(web::handle))
+        .route("/ext/{id}/", axum::routing::any(web::handle))
+        .route("/ext/{id}/{*rest}", axum::routing::any(web::handle))
 }
 
 #[cfg(test)]

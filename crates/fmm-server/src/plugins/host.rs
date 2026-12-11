@@ -39,8 +39,8 @@ pub struct PluginLog {
 }
 
 /// Connexion à un plugin qui tourne.
-struct Conn {
-    id: String,
+pub(super) struct Conn {
+    pub(super) id: String,
     out: mpsc::UnboundedSender<String>,
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, Value>>>>,
     next: AtomicU64,
@@ -49,6 +49,10 @@ struct Conn {
     commands: Mutex<BTreeMap<String, String>>,
     services: Mutex<BTreeSet<String>>,
     lua_warned: AtomicBool,
+    /// Routes HTTP/WebSocket montées sous `/api/ext/<id>`.
+    pub(super) routes: Mutex<Vec<super::web::Route>>,
+    /// WebSockets ouvertes vers ce plugin : identifiant -> envoi au client.
+    pub(super) sockets: Mutex<HashMap<u64, mpsc::UnboundedSender<super::web::WsOut>>>,
 }
 
 impl Conn {
@@ -56,11 +60,11 @@ impl Conn {
         let _ = self.out.send(msg.to_string());
     }
 
-    fn notify(&self, method: &str, params: Value) {
+    pub(super) fn notify(&self, method: &str, params: Value) {
         self.send(json!({ "jsonrpc": "2.0", "method": method, "params": params }));
     }
 
-    async fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
+    pub(super) async fn request(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
@@ -97,6 +101,7 @@ pub struct Host {
     states: Mutex<HashMap<String, &'static str>>,
     logs: Mutex<HashMap<String, VecDeque<PluginLog>>>,
     storage: Mutex<()>,
+    next_socket: AtomicU64,
 }
 
 impl Default for Host {
@@ -108,6 +113,7 @@ impl Default for Host {
             states: Mutex::default(),
             logs: Mutex::default(),
             storage: Mutex::new(()),
+            next_socket: AtomicU64::new(1),
         }
     }
 }
@@ -139,7 +145,7 @@ impl Host {
         self.states.lock().unwrap().remove(id);
     }
 
-    fn log(&self, id: &str, level: &str, text: impl Into<String>) {
+    pub(super) fn log(&self, id: &str, level: &str, text: impl Into<String>) {
         let text = text.into();
         match level {
             "error" => tracing::error!("plugin {id} : {text}"),
@@ -154,7 +160,11 @@ impl Host {
         }
     }
 
-    fn conn(&self, id: &str) -> Option<Arc<Conn>> {
+    pub(super) fn next_socket(&self) -> u64 {
+        self.next_socket.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(super) fn conn(&self, id: &str) -> Option<Arc<Conn>> {
         self.running.lock().unwrap().get(id).cloned()
     }
 
@@ -386,6 +396,8 @@ async fn run_once(app: &App, id: &str, stop: &Notify) -> Result<Outcome> {
         commands: Mutex::default(),
         services: Mutex::default(),
         lua_warned: AtomicBool::new(false),
+        routes: Mutex::default(),
+        sockets: Mutex::default(),
     });
     app.plugins.running.lock().unwrap().insert(id.to_string(), conn.clone());
 
@@ -468,6 +480,7 @@ async fn run_once(app: &App, id: &str, stop: &Notify) -> Result<Outcome> {
         "manager": { "version": env!("CARGO_PKG_VERSION") },
         "settings": effective_settings(&m, &rec),
         "data_dir": data,
+        "http_base": format!("/api/ext/{id}"),
         "game": app.game.state(),
     });
     let outcome = tokio::select! {
@@ -500,6 +513,9 @@ async fn run_once(app: &App, id: &str, stop: &Notify) -> Result<Outcome> {
         }
     }
     app.plugins.running.lock().unwrap().remove(id);
+    // Ferme les WebSockets du plugin (leur relais voit le canal se fermer).
+    conn.sockets.lock().unwrap().clear();
+    conn.routes.lock().unwrap().clear();
     for t in [&writer, &reader, &worker, &events, &errs] {
         t.abort();
     }
@@ -566,16 +582,16 @@ async fn handle(app: &App, conn: &Arc<Conn>, w: Work) {
     });
 }
 
-struct RpcError {
-    code: i64,
-    message: String,
+pub(super) struct RpcError {
+    pub(super) code: i64,
+    pub(super) message: String,
 }
 
-fn invalid(msg: impl Into<String>) -> RpcError {
+pub(super) fn invalid(msg: impl Into<String>) -> RpcError {
     RpcError { code: -32602, message: msg.into() }
 }
 
-fn failed(e: impl std::fmt::Display) -> RpcError {
+pub(super) fn failed(e: impl std::fmt::Display) -> RpcError {
     RpcError { code: -32000, message: e.to_string() }
 }
 
@@ -792,6 +808,10 @@ async fn dispatch(app: &App, conn: &Arc<Conn>, method: &str, p: &Value) -> Resul
             let params = json!({ "from": id, "name": name, "params": p.get("params").cloned().unwrap_or(Value::Null) });
             other.request("service", params, Duration::from_secs(10)).await.map_err(|e| failed(format!("{e:#}")))
         }
+        "http.register" => super::web::register(conn, p),
+        "http.unregister" => super::web::unregister(conn, p),
+        "ws.send" => super::web::send(conn, p),
+        "ws.close" => super::web::close(conn, p),
         "plugins.list" => {
             let recs = app.db().plugins.clone();
             Ok(json!(recs.iter().map(|(pid, r)| json!({ "id": pid, "version": r.version, "enabled": r.enabled, "state": app.plugins.state(pid) })).collect::<Vec<_>>()))

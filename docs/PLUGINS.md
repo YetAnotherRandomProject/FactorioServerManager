@@ -12,7 +12,7 @@ chaque type de plugin y accède à sa façon :
 
 | Type | Le plugin fournit | État |
 |---|---|---|
-| `process` | un exécutable ; le manager le lance et lui parle en JSON-RPC, un message JSON par ligne, sur stdin/stdout | **phase 1, disponible** |
+| `process` | un exécutable ; le manager le lance et lui parle en JSON-RPC, un message JSON par ligne, sur stdin/stdout | **disponible** |
 | `lua` | un `main.lua` (Lua 5.4 complet, module `fsm` pour l'API) | phase 3 |
 | `wasm` | un `.wasm` (Component Model, API décrite en WIT) | phase 4 |
 
@@ -20,8 +20,9 @@ Le JSON-RPC du type `process` *est* l'API. Les types `lua` et `wasm` en seront d
 
 Ce qui ne fait pas partie du cœur devient un plugin livré à part, dans son propre dépôt :
 
-- **Pont WebSocket** (phase 2) : expose la même API JSON-RPC sur une WebSocket. Un programme qui
-  tourne ailleurs s'y connecte et devient un plugin distant.
+- **Pont WebSocket** ([`fsm-plugin-websocket`](https://github.com/YetAnotherRandomProject/fsm-plugin-websocket)) :
+  expose la même API JSON-RPC sur une WebSocket. Un programme qui tourne ailleurs s'y connecte et
+  devient un plugin distant.
 - **Webhooks HTTP** : envoie les events choisis vers des URL.
 - **Discord** (phase 5) : les notifications actuelles, sorties du cœur.
 
@@ -98,12 +99,16 @@ attend une réponse (`result` ou `error`) ; une notification n'en a pas.
 
 | Méthode | Type | Paramètres | Réponse attendue |
 |---|---|---|---|
-| `initialize` | requête | `api`, `plugin` (`id`, `version`), `manager` (`version`), `settings`, `data_dir`, `game` (état) | `{ "subscribe": [motifs] }` (facultatif) |
+| `initialize` | requête | `api`, `plugin` (`id`, `version`), `manager` (`version`), `settings`, `data_dir`, `http_base` (`/api/ext/<id>`), `game` (état) | `{ "subscribe": [motifs] }` (facultatif) |
 | `event` | notification | `name`, `data`, `at` (ms) | — |
 | `hook` | requête | `name`, `data` | `{ "cancel": true, "reason": "…" }` pour annuler, sinon `{}` (2 s max) |
 | `command` | notification | `name`, `player`, `args` (texte après la commande) | — |
 | `service` | requête | `from`, `name`, `params` | résultat du service |
 | `settings_changed` | notification | `settings` | — |
+| `http` | requête | voir [Routes HTTP et WebSocket](#routes-http-et-websocket) | `status`, `headers`, `body`/`body_base64`/`json` (30 s max) |
+| `ws.open` | requête | `conn`, `path`, `query`, `headers`, `user` | `{ "accept": true }` pour accepter (10 s max) |
+| `ws.message` | notification | `conn`, `text` ou `binary` (base64) | — |
+| `ws.close` | notification | `conn`, `code`, `reason` (fermée par le client) | — |
 | `shutdown` | requête | — | `{}` |
 
 ### Du plugin vers le manager
@@ -129,6 +134,10 @@ attend une réponse (`result` ou `error`) ; une notification n'en a pas.
 | `services.register` | `name` | le plugin répond aux requêtes `service` de ce nom |
 | `services.call` | `plugin`, `name`, `params` | résultat renvoyé par l'autre plugin (10 s max) |
 | `plugins.list` | — | plugins installés (`id`, `version`, `state`) |
+| `http.register` | `path` (préfixe, `/` par défaut), `auth` (`public`, `moderator`, `admin` par défaut, `owner`) | `{ "url": "/api/ext/<id>/…" }` |
+| `http.unregister` | `path` | `{}` |
+| `ws.send` | `conn`, `text` ou `binary` (base64) | `{}` |
+| `ws.close` | `conn`, `code` (1000), `reason` | `{}` |
 
 Les requêtes d'un plugin sont traitées **dans l'ordre d'arrivée**, une à la fois (sauf `services.call`,
 traitée à part). Le manager peut envoyer des events pendant qu'un plugin attend une réponse.
@@ -165,6 +174,27 @@ Un plugin enregistre `!nom` avec `commands.register`. Quand un joueur écrit `!n
 le plugin reçoit la notification `command` (`name`, `player`, `args` = `texte`). Fonctionne sans mod :
 le manager lit le chat dans la sortie du serveur.
 
+### Routes HTTP et WebSocket
+
+Un plugin monte des routes sous **`/api/ext/<id>/…`** avec `http.register`, par exemple
+`{ "path": "/stats", "auth": "moderator" }` pour `/api/ext/<id>/stats` et tout ce qui est en dessous.
+Le préfixe le plus long l'emporte ; `/` couvre tout. Les routes sont oubliées à l'arrêt du plugin :
+il les déclare à chaque démarrage.
+
+- **Authentification** : le manager vérifie la session (cookie de l'interface) et le rôle avant de
+  relayer. `public` laisse passer tout le monde (webhooks entrants, pont WebSocket) : au plugin de
+  vérifier un jeton s'il en faut un. Le cookie de session n'est jamais transmis au plugin, et le
+  plugin ne peut pas en poser (`set-cookie` ignoré).
+- **HTTP** : requête `http` avec `method`, `path` (après `/api/ext/<id>`), `query` (brute), `headers`
+  (noms en minuscules), `user` (`username`, `role`, ou `null`) et le corps en `body` (texte UTF-8) ou
+  `body_base64` (8 Mo au plus). Réponse : `status` (200), `headers`, et `body` (texte), `body_base64`
+  ou `json` (sérialisé, `content-type: application/json`).
+- **WebSocket** : à la demande d'ouverture, requête `ws.open` (mêmes champs, plus `conn`, l'identifiant
+  de la connexion). Le plugin accepte avec `{ "accept": true }` ou refuse avec
+  `{ "accept": false, "status": 401, "reason": "…" }`. Il peut écrire avec `ws.send` dès `ws.open`.
+  Les messages du client arrivent en `ws.message`, sa fermeture en `ws.close`. À l'arrêt du plugin,
+  ses WebSockets sont fermées (code 1001). Messages de 8 Mo au plus.
+
 ## API HTTP du manager
 
 | Route | Rôle | Effet |
@@ -177,11 +207,12 @@ le manager lit le chat dans la sortie du serveur.
 | `PUT /api/plugins/{id}/settings` | admin | modifie les réglages (secret vide = inchangé) |
 | `GET /api/plugins/{id}/logs` | modérateur | journal du plugin |
 | `DELETE /api/plugins/{id}` | propriétaire | désinstalle (garde `data/` si `?keep_data=1`) |
+| `ANY /api/ext/{id}/…` | selon la route | routes HTTP et WebSocket du plugin |
 
 ## Phases
 
-1. **Hôte, API JSON-RPC et plugins `process`**, installation depuis GitHub ou un zip, API HTTP.
-2. Routes HTTP/WebSocket montées par les plugins (`/plugins/<id>/…`) et plugin **Pont WebSocket**.
+1. **Hôte, API JSON-RPC et plugins `process`**, installation depuis GitHub ou un zip, API HTTP. *Fait.*
+2. **Routes HTTP/WebSocket** montées par les plugins (`/api/ext/<id>/…`) et plugin **Pont WebSocket**. *Fait.*
 3. Plugins **Lua**.
 4. Plugins **WASM**.
 5. **Discord** et **Webhooks HTTP** en plugins ; page Plugins dans l'interface web.
