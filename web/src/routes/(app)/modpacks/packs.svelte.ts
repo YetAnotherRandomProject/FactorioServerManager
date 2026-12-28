@@ -18,10 +18,13 @@ import {
 	freshProposals,
 	initialRevisions,
 	packEntry,
+	portalSha1,
 	versionOption
 } from '#lib/mock/modpacks-majs.ts';
+import { demoPlan, listKey, type CheckChange, type CheckOptions, type CheckPlan, type TestReport, type TestStatus } from '#lib/mock/modcheck.ts';
 import { settingsApi } from '#lib/mock/parametres-comptes.ts';
 import { session } from '#lib/mock/session.svelte.ts';
+import { BUILTIN_MODS } from '#lib/mock/types.ts';
 import type { Branch, I18nMessage, ModFile, Pack, PackMod, Save, UpdateProposal } from '#lib/mock/types.ts';
 import { ago, latency, ulid } from '#lib/mock/util.ts';
 
@@ -42,6 +45,20 @@ export class StaleError extends Error {
 	}
 }
 
+/** Test de chargement d'une liste (`listKey`), en cours ou terminé. */
+export interface TestState {
+	key: string;
+	list: string;
+	running: boolean;
+	/** Mod dont on cherche l'incompatibilité (recherche par essais successifs). */
+	search: string | null;
+	cancelling: boolean;
+	progress: number | null;
+	message: string;
+	error: string | null;
+	report: TestReport | null;
+}
+
 class PackStore {
 	packs = $state<Pack[]>(structuredClone(PACKS) as Pack[]);
 	revisions = $state<RevisionRecord[]>(initialRevisions());
@@ -58,6 +75,130 @@ class PackStore {
 	drafts = $state<Record<string, PackMod[]>>({});
 	/** Licences restrictives confirmées par un admin, par SHA1 (`license_ack`). */
 	acks = $state<Record<string, { by: string; at: number }>>({});
+
+	/** Dernier test de chargement de chaque pack. */
+	tests = $state<Record<string, TestState>>({});
+	/** Incrémenté quand l'analyse des problèmes doit être refaite à liste égale. */
+	checkTick = $state(0);
+
+	/* ---------------------------------------------------------- problèmes */
+
+	/** Problèmes d'une liste de mods et corrections (`POST /saves/{id}/modcheck/plan`). */
+	async check(id: string, mods: readonly PackMod[], options: CheckOptions = {}): Promise<CheckPlan> {
+		await latency(80, 250);
+		const contexts = this.savesOf(id)
+			.filter((s) => s.status !== 'error')
+			.map((s) => BUILTIN_MODS.filter((b) => s.builtins[b]));
+		return demoPlan(mods, this.get(id)?.mods ?? [], contexts, options, this.extraFiles);
+	}
+
+	/** Applique des corrections au brouillon. */
+	applyChanges(id: string, changes: readonly CheckChange[]): void {
+		this.editDraft(id, (mods) => {
+			const out = [...mods];
+			for (const c of changes) {
+				const i = out.findIndex((m) => m.name === c.name);
+				const same = i >= 0 && out[i].version === c.version;
+				const sha1 = same ? out[i].sha1 : (versionOption(c.name, c.version, undefined, this.extraFiles)?.sha1 ?? portalSha1(c.name, c.version));
+				const entry: PackMod = { name: c.name, version: c.version, sha1, enabled: c.enabled, pinned: i >= 0 && out[i].pinned };
+				if (i >= 0) out[i] = entry;
+				else out.push(entry);
+			}
+			return out;
+		});
+	}
+
+	/** Oublie une incompatibilité découverte par un test (rien à faire dans la maquette). */
+	async forgetConflict(_a: string, _b: string): Promise<void> {
+		this.checkTick++;
+	}
+
+	/* ---------------------------------------------------------- test de chargement */
+
+	/**
+	 * Charge la liste dans un Factorio à part, sans toucher à la partie. `search` : cherche le mod
+	 * incompatible avec celui-ci. `version` : version du jeu (défaut : celle de la save).
+	 */
+	async startTest(id: string, mods: readonly PackMod[], search: string | null = null, version: string | null = null): Promise<void> {
+		if (this.tests[id]?.running) return;
+		const before = this.tests[id];
+		this.tests[id] = {
+			key: '',
+			list: listKey(mods),
+			running: true,
+			search,
+			cancelling: false,
+			progress: null,
+			message: '',
+			error: null,
+			report: search ? (before?.report ?? null) : null
+		};
+		const state = this.tests[id];
+		try {
+			state.key = await this.testRequest(id, mods, search, version);
+			for (;;) {
+				const s = await this.testStatus(state.key);
+				state.progress = s.progress;
+				state.message = s.message;
+				if (!s.running) {
+					state.error = s.error;
+					state.report = s.error ? null : s.report;
+					break;
+				}
+				await new Promise((r) => setTimeout(r, 1200));
+			}
+		} catch (e) {
+			state.error = e instanceof Error ? e.message : String(e);
+		}
+		state.running = false;
+		if (search) this.checkTick++;
+	}
+
+	async cancelTest(id: string): Promise<void> {
+		const state = this.tests[id];
+		if (!state?.running) return;
+		state.cancelling = true;
+		await this.testCancel(state.key);
+	}
+
+	#demoTest: { started: number; seconds: number; cancelled: boolean; report: TestReport } | null = null;
+
+	/** Lance le test ; renvoie sa clé. Maquette : Teleporters et Krastorio2 ne se chargent pas ensemble. */
+	async testRequest(_id: string, mods: readonly PackMod[], search: string | null, version: string | null): Promise<string> {
+		await latency();
+		const on = (name: string) => mods.find((m) => m.name === name && m.enabled);
+		const [a, b] = [on('Teleporters'), on('Krastorio2')];
+		const failing = !!a && !!b;
+		this.#demoTest = {
+			started: Date.now(),
+			seconds: search ? 7 : 4,
+			cancelled: false,
+			report: {
+				ok: !failing,
+				text: failing ? `Failed to load mod "Teleporters": __Teleporters__/data-updates.lua:12: attempt to index field 'accumulator' (a nil value)` : '',
+				culprits: a && failing ? [{ name: a.name, version: a.version }] : [],
+				game: version ?? '2.1.25',
+				at: Date.now() / 1000,
+				seconds: search ? 7 : 4,
+				search: search ? 'partner' : null,
+				pair: search ? ['Teleporters', 'Krastorio2'] : []
+			}
+		};
+		return 'demo';
+	}
+
+	async testStatus(_key: string): Promise<TestStatus> {
+		const d = this.#demoTest;
+		if (!d) return { running: false, progress: null, message: '', error: null, report: null };
+		const p = (Date.now() - d.started) / 1000 / d.seconds;
+		const running = p < 1 && !d.cancelled;
+		const report: TestReport = d.cancelled ? { ...d.report, search: 'cancelled', pair: [] } : d.report;
+		return { running, progress: Math.min(1, p), message: '', error: null, report: running ? null : report };
+	}
+
+	async testCancel(_key: string): Promise<void> {
+		if (this.#demoTest) this.#demoTest.cancelled = true;
+	}
 
 	/* ---------------------------------------------------------- portail */
 
@@ -97,6 +238,25 @@ class PackStore {
 		delete next[id];
 		this.drafts = next;
 	}
+
+	/**
+	 * Épingle ou libère un mod. Enregistré tout de suite, hors du brouillon : la partie ne change pas,
+	 * seules les mises à jour proposées en tiennent compte.
+	 */
+	async setPinned(id: string, name: string, pinned: boolean): Promise<boolean> {
+		for (const list of [this.get(id)?.mods, this.drafts[id]]) {
+			const m = list?.find((x) => x.name === name);
+			if (m) m.pinned = pinned;
+		}
+		return true;
+	}
+
+	isPinned(id: string, name: string): boolean {
+		return !!this.get(id)?.mods.find((m) => m.name === name)?.pinned;
+	}
+
+	/** Charge l'historique du pack (déjà en mémoire dans la maquette). */
+	async loadHistory(_id: string): Promise<void> {}
 
 	/** Prépare le brouillon à partir de propositions de la nuit (écran Mises à jour). */
 	prepareFromProposals(id: string, proposalIds: number[]): number {
@@ -365,7 +525,7 @@ class PackStore {
 		const fresh = freshProposals(nextId).filter((f) => {
 			const pack = this.get(f.packId);
 			const entry = pack?.mods.find((m) => m.name === f.name);
-			return entry?.version === f.fromVersion && !entry.pinned && !this.proposals.some((p) => p.packId === f.packId && p.name === f.name && p.toVersion === f.toVersion);
+			return entry?.version === f.fromVersion && !this.proposals.some((p) => p.packId === f.packId && p.name === f.name && p.toVersion === f.toVersion);
 		});
 		this.proposals = [...fresh, ...this.proposals];
 		return fresh.length;

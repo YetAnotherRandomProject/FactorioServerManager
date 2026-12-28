@@ -13,6 +13,7 @@
 		Download,
 		FileUp,
 		FolderOpen,
+		Gauge,
 		GitCompare,
 		Info,
 		LayoutGrid,
@@ -52,8 +53,10 @@
 	import AnalysisWizard from '../AnalysisWizard.svelte';
 	import DeleteSaveDialog from '../DeleteSaveDialog.svelte';
 	import SaveStatusBadge from '../SaveStatusBadge.svelte';
+	import { suivi } from '#lib/mock/suivi.svelte.ts';
 	import { headless } from '../../headless/headless.svelte.ts';
 	import { saveErrorText } from '../text.ts';
+	import BenchPanel from './BenchPanel.svelte';
 	import DlcPanel from './DlcPanel.svelte';
 	import MigrateDialog from './MigrateDialog.svelte';
 	import ModSettingsPanel from './ModSettingsPanel.svelte';
@@ -64,8 +67,9 @@
 	import RenameDialog from './RenameDialog.svelte';
 	import ReplaceFileDialog from './ReplaceFileDialog.svelte';
 	import SaveFilesTab from './SaveFilesTab.svelte';
+	import UpgradeAlert from './UpgradeAlert.svelte';
 
-	let tab = $state('overview');
+	let tab = $state(page.url.searchParams.get('tab') === 'perf' ? 'perf' : 'overview');
 	let activateOpen = $state(false);
 	let migrateOpen = $state(false);
 	let replaceOpen = $state(false);
@@ -85,6 +89,10 @@
 		if (!save) return undefined;
 		const s = save;
 		const current = headless.current(s.branch);
+		// Nouvelle version refusée par ses mods : la save garde l'ancienne.
+		const blocked = suivi.blocked[s.id];
+		const kept = blocked && headless.installs.find((i) => i.version === blocked.from && i.state === 'ready');
+		if (kept) return kept;
 		if (current && compareVersions(current.version, s.gameVersion) >= 0) return current;
 		return headless.installs
 			.filter((i) => i.branch === s.branch && i.state === 'ready' && compareVersions(i.version, s.gameVersion) >= 0)
@@ -101,6 +109,7 @@
 		{ id: 'overview', label: t('saves.detail.tabs.overview'), icon: LayoutGrid },
 		{ id: 'mods', label: t('saves.detail.tabs.mods'), icon: Boxes, badge: save?.headerMods.length },
 		{ id: 'settings', label: t('saves.detail.tabs.settings'), icon: Settings2 },
+		{ id: 'perf', label: t('suivi.bench.tab'), icon: Gauge },
 		{ id: 'files', label: t('saves.detail.tabs.files'), icon: SaveIcon, badge: fileCount }
 	]);
 
@@ -264,6 +273,8 @@
 			</Panel>
 		{/if}
 
+		<UpgradeAlert {save} {canManage} />
+
 		<Tabs {tabs} bind:active={tab} label={t('saves.detail.tabsLabel')} />
 
 		{#if tab === 'overview'}
@@ -293,6 +304,8 @@
 				<!-- Surcharge réglage par réglage : pas encore gérée par le serveur. -->
 				{#if !mode.live}<OverridePanel {save} />{/if}
 			</div>
+		{:else if tab === 'perf'}
+			{#key save.id}<BenchPanel {save} {canManage} />{/key}
 		{:else if tab === 'files'}
 			<SaveFilesTab {save} bind:restoreId bind:saveNowOpen />
 		{/if}

@@ -37,6 +37,8 @@ pub struct GameState {
     pub version: Option<String>,
     pub started_at: Option<u64>,
     pub players: Vec<String>,
+    /// Mises à jour par seconde, mesurées par la sonde (0 : partie en pause) ; rien sans sonde.
+    pub ups: Option<f32>,
     /// Dernier arrêt : code de sortie ou message.
     pub last_exit: Option<String>,
     #[serde(skip)]
@@ -68,14 +70,70 @@ pub struct Game {
     pub tx: broadcast::Sender<LogLine>,
     /// Events du jeu relayés par la sonde native (voir probe.rs), un objet JSON chacun.
     pub events: broadcast::Sender<Arc<serde_json::Value>>,
+    /// Mesures des UPS envoyées par la sonde.
+    updates: Mutex<Updates>,
     /// Écoute du socket de la sonde pour la partie en cours.
     probe: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 const HISTORY: usize = 2000;
-/// Délai accordé à la sauvegarde de fin avant SIGKILL.
 /// Dates des relances automatiques récentes (pour limiter les boucles de plantage).
 static AUTO_RESTARTS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Une mesure plus vieille que ça ne dit plus rien de la partie.
+const UPS_FRESH: Duration = Duration::from_secs(5);
+
+/// En dessous, les mesures coupées par une pause fausseraient la moyenne.
+const MIN_PLAYED_MS: u64 = 15_000;
+
+#[derive(Default)]
+struct Updates {
+    /// Dernières mesures : date, mises à jour, durée (ms).
+    recent: VecDeque<(std::time::Instant, u64, u64)>,
+    /// Cumul depuis le dernier relevé de l'historique, hors pauses (mesures sans mise à jour).
+    updates: u64,
+    ms: u64,
+    paused_ms: u64,
+}
+
+impl Updates {
+    fn add(&mut self, updates: u64, ms: u64) {
+        self.recent.push_back((std::time::Instant::now(), updates, ms));
+        while self.recent.len() > 3 {
+            self.recent.pop_front();
+        }
+        if updates > 0 {
+            self.updates += updates;
+            self.ms += ms;
+        } else {
+            self.paused_ms += ms;
+        }
+    }
+
+    /// UPS moyens hors pauses depuis le dernier appel ; 0 si la partie n'a presque pas tourné.
+    fn take(&mut self) -> Option<f32> {
+        let (updates, ms, paused) = (std::mem::take(&mut self.updates), std::mem::take(&mut self.ms), std::mem::take(&mut self.paused_ms));
+        if ms < MIN_PLAYED_MS && paused > 0 {
+            return Some(0.0);
+        }
+        per_second(updates, ms)
+    }
+
+    fn now(&self) -> Option<f32> {
+        let fresh = || self.recent.iter().filter(|(at, ..)| at.elapsed() < UPS_FRESH);
+        per_second(fresh().map(|m| m.1).sum(), fresh().map(|m| m.2).sum())
+    }
+}
+
+fn per_second(updates: u64, ms: u64) -> Option<f32> {
+    (ms > 0).then(|| updates as f32 * 1000.0 / ms as f32)
+}
+
+impl GameState {
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+}
 
 pub struct Launch {
     pub exe: PathBuf,
@@ -95,6 +153,7 @@ impl Game {
                 version: None,
                 started_at: None,
                 players: vec![],
+                ups: None,
                 last_exit: None,
                 rcon: None,
                 mods: None,
@@ -106,6 +165,7 @@ impl Game {
             seq: Mutex::new(0),
             tx: broadcast::channel(1024).0,
             events: broadcast::channel(4096).0,
+            updates: Mutex::new(Updates::default()),
             probe: Mutex::new(None),
         }
     }
@@ -124,11 +184,49 @@ impl Game {
     }
 
     pub fn state(&self) -> GameState {
-        self.state.lock().unwrap().clone()
+        let mut st = self.state.lock().unwrap().clone();
+        if st.status == Status::Running {
+            st.ups = self.updates.lock().unwrap().now();
+        }
+        st
+    }
+
+    /// Mesure de la sonde : `updates` mises à jour de la carte en `ms` millisecondes.
+    pub fn add_updates(&self, updates: u64, ms: u64) {
+        if self.state.lock().unwrap().status == Status::Running {
+            self.updates.lock().unwrap().add(updates, ms);
+        }
+    }
+
+    /// UPS moyens depuis le dernier appel, pour l'historique des ressources.
+    pub fn take_ups(&self) -> Option<f32> {
+        self.updates.lock().unwrap().take()
+    }
+
+    /// Ajoute ou retire un joueur connecté ; faux si la liste le disait déjà.
+    pub fn set_player(&self, name: &str, joined: bool) -> bool {
+        let mut st = self.state.lock().unwrap();
+        if st.status == Status::Stopped || st.players.iter().any(|p| p == name) == joined {
+            return false;
+        }
+        if joined {
+            st.players.push(name.to_string());
+        } else {
+            st.players.retain(|p| p != name);
+        }
+        true
     }
 
     pub fn history(&self) -> Vec<LogLine> {
         self.history.lock().unwrap().iter().cloned().collect()
+    }
+
+    /// Dernière erreur écrite par le jeu depuis son lancement.
+    fn last_error(&self) -> Option<String> {
+        let h = self.history.lock().unwrap();
+        let since = h.iter().rposition(|l| l.kind == "manager" && l.text.starts_with("Démarrage de Factorio")).unwrap_or(0);
+        let lines: Vec<&str> = h.iter().skip(since).filter(|l| l.kind != "manager").map(|l| l.text.as_str()).collect();
+        error_text(&lines)
     }
 
     pub fn push(&self, kind: &'static str, text: impl Into<String>) {
@@ -242,16 +340,26 @@ pub fn spawn_heartbeat(app: &App, started: std::time::Instant) {
     });
 }
 
+/// Dernière erreur d'un journal du jeu, avec ses lignes de détail (sans horodatage).
+fn error_text(lines: &[&str]) -> Option<String> {
+    let dated = |l: &str| l.split_whitespace().next().is_some_and(|w| w.parse::<f64>().is_ok());
+    let i = lines.iter().rposition(|l| dated(l) && l.contains(" Error "))?;
+    let first = lines[i].split_once(".cpp:").and_then(|(_, r)| r.split_once(": ")).map_or(lines[i].trim(), |(_, m)| m);
+    let rest = lines[i + 1..].iter().take_while(|l| !dated(l)).take(12).copied();
+    Some(std::iter::once(first).chain(rest).collect::<Vec<_>>().join("\n").trim().to_string())
+}
+
 fn free_port() -> Result<u16> {
     Ok(std::net::TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port())
 }
 
 fn classify(line: &str) -> &'static str {
-    if line.contains("[CHAT]") {
+    let tag = crate::players::tagged(line).map(|(tag, _)| tag);
+    if tag == Some("CHAT") {
         "chat"
-    } else if line.contains("[JOIN]") {
+    } else if tag == Some("JOIN") {
         "join"
-    } else if line.contains("[LEAVE]") {
+    } else if tag == Some("LEAVE") {
         "leave"
     } else if line.contains("Error") || line.contains("error") {
         "error"
@@ -260,39 +368,14 @@ fn classify(line: &str) -> &'static str {
     }
 }
 
-/// Met à jour l'historique d'un joueur à son arrivée ou à son départ.
-fn player_seen(app: &App, name: &str, joined: bool) {
-    let t = now();
-    let _ = app.update(|db| {
-        let p = db.players.entry(name.to_string()).or_default();
-        if p.first_seen == 0 {
-            p.first_seen = t;
-        }
-        p.last_seen = t;
-        if joined {
-            p.sessions += 1;
-            p.joined_at = Some(t);
-        } else if let Some(j) = p.joined_at.take() {
-            p.playtime += t.saturating_sub(j);
-        }
-    });
-}
-
 /// « 2026-12-07 10:00:00 [CHAT] Alice: salut » -> (Alice, salut). Ignore le serveur (`<server>`).
 fn chat_line(line: &str) -> Option<(String, String)> {
-    let rest = line.split("[CHAT]").nth(1)?.trim_start();
+    let (_, rest) = crate::players::tagged(line).filter(|(tag, _)| *tag == "CHAT")?;
     let (player, message) = rest.split_once(": ")?;
     if player.starts_with('<') || player.contains(' ') {
         return None;
     }
     Some((player.to_string(), message.trim_end().to_string()))
-}
-
-/// « 2026-12-07 10:00:00 [JOIN] Alice joined the game » -> Alice
-fn player_after(line: &str, tag: &str) -> Option<String> {
-    let rest = line.split(tag).nth(1)?.trim();
-    let name = rest.split_whitespace().next()?;
-    Some(name.trim_end_matches(':').to_string())
 }
 
 /// Démarre le jeu (la réservation doit avoir été faite).
@@ -345,7 +428,7 @@ pub async fn start(app: &App, l: Launch) -> Result<()> {
         cmd.arg("--use-server-whitelist").arg("--server-whitelist").arg(l.run_dir.join("server-whitelist.json"));
     }
     // Sonde native : events du jeu sur un socket, sans mod (les succès restent actifs).
-    for (k, v) in crate::probe::listen(app, &l.exe, &l.run_dir).unwrap_or_default() {
+    for (k, v) in crate::probe::listen(app, &l.exe, &l.run_dir, &l.version).unwrap_or_default() {
         cmd.env(k, v);
     }
     let mut child = cmd.spawn().with_context(|| format!("lancement de {}", l.exe.display()))?;
@@ -369,29 +452,15 @@ pub async fn start(app: &App, l: Launch) -> Result<()> {
             let mut lines = BufReader::new(out).lines();
             let mut steps = Steps::default();
             while let Ok(Some(line)) = lines.next_line().await {
+                // Liaisons du manager lui-même : sans intérêt, et nombreuses.
+                if line.contains("New RCON connection from IP ADDR:({127.0.0.1:") {
+                    continue;
+                }
                 let step = if app.game.state().status == Status::Starting { steps.feed(&line) } else { None };
                 let kind = classify(&line);
-                if kind == "join"
-                    && let Some(p) = player_after(&line, "[JOIN]")
-                {
-                    player_seen(&app, &p, true);
-                }
-                if kind == "leave"
-                    && let Some(p) = player_after(&line, "[LEAVE]")
-                {
-                    player_seen(&app, &p, false);
-                }
-                if kind == "join"
-                    && let Some(p) = player_after(&line, "[JOIN]")
-                {
-                    crate::notify::send(&app, "players", &[("detail", &format!("{p} ➜"))]);
-                    crate::plugins::emit(&app, "manager.player_joined", serde_json::json!({ "player": p }));
-                }
-                if kind == "leave"
-                    && let Some(p) = player_after(&line, "[LEAVE]")
-                {
-                    crate::notify::send(&app, "players", &[("detail", &format!("{p} ⬅"))]);
-                    crate::plugins::emit(&app, "manager.player_left", serde_json::json!({ "player": p }));
+                crate::players::on_line(&app, &line);
+                if line.contains("Saving to _autosave") && crate::players::tagged(&line).is_none() {
+                    crate::feed::push(&app, "autosave", serde_json::Value::Null);
                 }
                 if kind == "chat"
                     && let Some((player, message)) = chat_line(&line)
@@ -404,20 +473,10 @@ pub async fn start(app: &App, l: Launch) -> Result<()> {
                     if started {
                         st.status = Status::Running;
                     }
-                    if kind == "join"
-                        && let Some(p) = player_after(&line, "[JOIN]")
-                        && !st.players.contains(&p)
-                    {
-                        st.players.push(p);
-                    }
-                    if kind == "leave"
-                        && let Some(p) = player_after(&line, "[LEAVE]")
-                    {
-                        st.players.retain(|x| *x != p);
-                    }
                     started.then(|| (st.save_id.clone().unwrap_or_default(), st.version.clone().unwrap_or_default()))
                 };
                 if let Some((id, version)) = started {
+                    crate::upgrade::started(&app, &id, &version);
                     crate::modinfo::spawn_apply_pending(&app, &id);
                     crate::notify::send(&app, "start", &[("save", &crate::notify::save_name(&app, &id)), ("version", &version)]);
                 }
@@ -441,6 +500,7 @@ pub async fn start(app: &App, l: Launch) -> Result<()> {
     }
     let app2 = app.clone();
     let save_id = l.save_id.clone();
+    let version = l.version.clone();
     tokio::spawn(async move {
         let status = child.wait().await;
         let ok = matches!(&status, Ok(s) if s.success());
@@ -449,11 +509,12 @@ pub async fn start(app: &App, l: Launch) -> Result<()> {
             Ok(s) => format!("Serveur arrêté : {s}"),
             Err(e) => format!("Serveur arrêté : {e}"),
         };
-        let mut crashed = false;
+        let (mut crashed, mut never_started) = (false, false);
         {
             let mut st = app2.game.state.lock().unwrap();
             if st.generation == generation {
                 crashed = st.status == Status::Running && !ok;
+                never_started = st.status == Status::Starting && !ok;
                 st.status = Status::Stopped;
                 st.pid = None;
                 st.rcon = None;
@@ -472,14 +533,21 @@ pub async fn start(app: &App, l: Launch) -> Result<()> {
             }
             // Joueurs encore connectés à l'arrêt : clôt leur session.
             for p in db.players.values_mut() {
-                if let Some(j) = p.joined_at.take() {
-                    p.playtime += now().saturating_sub(j);
-                    p.last_seen = now();
-                }
+                p.leave(now(), &save_id);
             }
         });
         app2.game.push("manager", msg.clone());
         let name = crate::notify::save_name(&app2, &save_id);
+        if never_started {
+            // Premier lancement sur une nouvelle version : la save, intacte, repart sur l'ancienne.
+            let error = app2.game.last_error().unwrap_or_else(|| msg.clone());
+            if let Some(old) = crate::upgrade::fallback(&app2, &save_id, &version, &error) {
+                if let Err(e) = crate::api::launch_on(&app2, save_id, Some(old)) {
+                    app2.game.push("error", format!("Relance impossible : {}", e.1));
+                }
+                return;
+            }
+        }
         if !crashed {
             crate::notify::send(&app2, "stop", &[("save", &name)]);
             return;
@@ -506,12 +574,38 @@ pub async fn start(app: &App, l: Launch) -> Result<()> {
         app2.game.push("manager", "Relance automatique après le plantage");
         tokio::time::sleep(Duration::from_secs(5)).await;
         if app2.game.state().status == Status::Stopped
-            && let Err(e) = crate::api::launch(&app2, save_id)
+            && let Err(e) = crate::api::launch_on(&app2, save_id, Some(version))
         {
             app2.game.push("error", format!("Relance impossible : {}", e.1));
         }
     });
     Ok(())
+}
+
+/// Arrêt du manager (`docker stop`) : la partie a `grace` pour sauvegarder et quitter, puis elle
+/// est coupée. Une sauvegarde interrompue laisse la précédente intacte (le jeu écrit à part).
+pub async fn stop_now(app: &App, grace: Duration) {
+    let Some(pid) = pid(app) else { return };
+    let _ = stop(app);
+    let deadline = tokio::time::Instant::now() + grace;
+    let running = || app.game.state().status != Status::Stopped;
+    while running() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if running() {
+        tracing::warn!("la partie n'a pas fini de sauvegarder en {} s : arrêt forcé", grace.as_secs());
+        unsafe {
+            libc::kill(pid as i32, libc::SIGKILL);
+        }
+        for _ in 0..20 {
+            if !running() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    // Laisse la fin de partie s'enregistrer (temps de jeu, dernière utilisation).
+    tokio::time::sleep(Duration::from_millis(200)).await;
 }
 
 /// Demande l'arrêt : SIGINT (sauvegarde), puis SIGKILL si le jeu ne s'arrête pas à temps.
@@ -577,6 +671,19 @@ pub fn host_stats() -> (u64, usize) {
     (mem, std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1))
 }
 
+/// Mémoire encore libre (octets), limite du conteneur comprise.
+pub fn free_memory() -> u64 {
+    let read = |p: &str| std::fs::read_to_string(p).ok();
+    let field = |text: &str, name: &str| text.lines().find_map(|l| l.strip_prefix(name))?.split_whitespace().next()?.parse::<u64>().ok();
+    let host = read("/proc/meminfo").and_then(|m| field(&m, "MemAvailable:")).map_or(u64::MAX, |kb| kb * 1024);
+    let group = "/sys/fs/cgroup";
+    let limit = read(&format!("{group}/memory.max")).and_then(|v| v.trim().parse::<u64>().ok());
+    let used = read(&format!("{group}/memory.current")).and_then(|v| v.trim().parse::<u64>().ok());
+    // Le cache disque compte comme utilisé, mais le noyau le rend au besoin.
+    let cache = read(&format!("{group}/memory.stat")).and_then(|v| field(&v, "inactive_file ")).unwrap_or(0);
+    limit.zip(used).map_or(host, |(l, u)| host.min(l.saturating_sub(u.saturating_sub(cache))))
+}
+
 /// Commande RCON du manager lui-même (lecture des réglages…) : rien dans le journal de la partie.
 pub async fn rcon_quiet(app: &App, command: &str) -> Result<String> {
     let (port, pw) = {
@@ -638,6 +745,28 @@ mod tests {
     }
 
     #[test]
+    fn average_ups_ignores_pauses() {
+        let mut u = Updates::default();
+        assert_eq!(u.take(), None);
+        // 10 mises à jour isolées dans une minute de pause.
+        u.add(10, 1000);
+        u.add(0, 59_000);
+        assert_eq!(u.take(), Some(0.0));
+        u.add(1200, 20_000);
+        u.add(0, 40_000);
+        assert_eq!(u.take(), Some(60.0));
+        u.add(300, 10_000);
+        assert_eq!(u.take(), Some(30.0));
+    }
+
+    #[test]
+    fn reads_last_error() {
+        let log = ["   0.1 Loading", "   0.5 Error Server.cpp:85: failed: \"x errored", "__x__/control.lua:1: boom", "", "   0.6 Goodbye"];
+        assert_eq!(error_text(&log).unwrap(), "failed: \"x errored\n__x__/control.lua:1: boom");
+        assert_eq!(error_text(&["   0.1 Loading"]), None);
+    }
+
+    #[test]
     fn masks_password() {
         assert_eq!(mask_password("2026 [CHAT] <server>: /config set password abc def".into()), "2026 [CHAT] <server>: /config set password ***");
         assert_eq!(mask_password("> /config set password".into()), "> /config set password");
@@ -653,8 +782,6 @@ mod tests {
 
     #[test]
     fn parses_players() {
-        assert_eq!(player_after("2026-12-07 10:00:00 [JOIN] Alice joined the game", "[JOIN]").as_deref(), Some("Alice"));
-        assert_eq!(player_after("2026-12-07 10:00:00 [LEAVE] Bob left the game", "[LEAVE]").as_deref(), Some("Bob"));
         assert_eq!(classify("2026-12-07 10:00:00 [CHAT] Alice: salut"), "chat");
     }
 }

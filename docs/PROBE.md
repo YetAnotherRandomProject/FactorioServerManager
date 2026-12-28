@@ -24,8 +24,12 @@ ne modifie aucun état du jeu : pas de désynchronisation.
 - Fonctions trouvées par leur **nom** dans la table des symboles du binaire (le headless Linux
   n'est pas « strippé ») : pas de signature binaire à maintenir.
 - Le DWARF du jeu ne contient pas ses types : les quelques offsets de champs utilisés ont été lus
-  au désassemblage et ne sont activés que pour une build vérifiée (`LAYOUT_BUILD` dans
-  `probe.rs`). Sur une autre version, les events arrivent sans numéro de joueur ni position.
+  au désassemblage de la 2.1.25 (`LAYOUT_BUILD` dans `probe.rs`). Ils servent pour toute la
+  branche 2.1 (`FMM_PROBE_BRANCH`, donnée par le manager), vérifiés aussi sur la 2.1.28 : hors de
+  la 2.1.25, chaque lecture est protégée (adresse illisible = donnée vide, pas de crash) et le
+  tick est contrôlé pendant les 60 premières mises à jour ; s'il n'avance pas d'un en un, la
+  sonde renonce aux données détaillées. Sur une autre branche, les events arrivent sans elles.
+- Le nombre d'appels de `Map::runUpdateTick` donne les UPS sur **toutes** les versions, sans offset.
 - Sans `FMM_PROBE_SOCKET`, hors du binaire `factorio` ou si un symbole manque, la sonde ne fait
   rien et le jeu démarre normalement.
 
@@ -41,12 +45,12 @@ Sur 2.1.25, 217 des 227 events de `defines.events` sont couverts, plus `on_tick`
   flottants) : `chunk_generated`, `console_chat`, `built_entity`, `post_entity_died`,
   `player_changed_position`… Données : `player` quand le premier argument est un `Player*`,
   `message` pour `console_chat`.
-- Les points d'émission inlinés (139 sur 2.1.25, build vérifiée seulement : la table des ids
+- Les points d'émission inlinés (139 sur 2.1.25 et 2.1.28, branche 2.1 seulement : la table des ids
   d'events en dépend) : `rocket_launched`, `player_mined_entity`, `surface_created`,
   `marked_for_deconstruction`, `cargo_pod_delivered_cargo`… Un point d'émission situé dans une
   fonction déjà détournée pour le même event, ou d'un event qui a un hook spécifique, est ignoré
   (doublon). Leurs données sont décrites ci-dessous.
-- Hooks spécifiques (build vérifiée seulement, voir `SPECIALS` dans `probe.rs`) :
+- Hooks spécifiques (branche 2.1 seulement, voir `SPECIALS` dans `probe.rs`) :
 
 | Event | Fonction du jeu | Données | Vérifié |
 |---|---|---|---|
@@ -107,12 +111,21 @@ Une ligne JSON par event sur le socket `fmm-probe.sock` du dossier de la partie 
 {"ev":"player_position","t":15230,"tick":2600,"player":1,"x":12.5,"y":-3.25}
 {"ev":"rocket_launched","t":68382,"tick":5755,"rocket":"rocket-silo-rocket","rocket_position":{"x":-39.5,"y":-285.7},"rocket_silo":"rocket-silo","rocket_silo_position":{"x":-39.5,"y":-39.5}}
 {"ev":"forces_merged","t":17000,"tick":2672,"source_name":"bleu","destination":"player"}
+{"ev":"probe_stats","tick":5755,"updates":60,"ms":1000}
 {"ev":"probe_dropped","count":42}
 ```
 
 Dans `probe_hello`, `hooks` liste les events écoutés et `sites` compte les points d'émission
 posés (`sites_refused` : motifs trouvés mais écartés). Le manager publie chaque event (hors
-`probe_hello` et `probe_dropped`, journalisés) sur `Game::events` (`tokio::sync::broadcast`).
+`probe_hello` et `probe_dropped`, journalisés, et `probe_stats`) sur `Game::events`
+(`tokio::sync::broadcast`). Il s'en sert lui-même pour :
+
+- les UPS (`probe_stats`, chaque seconde : mises à jour de la carte et durée de la mesure ;
+  0 = partie en pause) ;
+- la liste des joueurs (`players.rs`) : une arrivée ou un départ déclenche `/players online`, qui
+  fait foi ; ce contrôle a aussi lieu toutes les 10 s ;
+- les derniers événements du tableau de bord (`feed.rs`) : morts, recherches, fusées, succès,
+  expulsions, bannissements.
 
 ## Configuration
 
@@ -122,6 +135,7 @@ posés (`sites_refused` : motifs trouvés mais écartés). Le manager publie cha
 | `FMM_PROBE_LIB` | Chemin de la bibliothèque (défaut `/usr/local/lib/fmm/libfmm_probe.so`). |
 | `FMM_PROBE_EXCLUDE` | Events à ne pas détourner (fonctions et points d'émission), séparés par des virgules (passée au jeu). |
 | `FMM_PROBE_POSITION_MS` | Intervalle des positions (passée au jeu). |
+| `FMM_PROBE_BRANCH` | Branche du jeu lancé (donnée par le manager). |
 
 ## Nouvelle version de Factorio
 
@@ -130,8 +144,10 @@ posés (`sites_refused` : motifs trouvés mais écartés). Le manager publie cha
 2. Pour réactiver les points d'émission : mettre à jour `EVENT_NAMES` dans `sites/mod.rs` (ordre
    de `defines.events`, lu dans le jeu) et vérifier `SCRIPT_FIELD` (le `+0x490` lu juste après
    l'id), puis régénérer leurs données :
-   `python3 tools/probe/site_data.py <factorio> crates/fmm-probe/src/sites/data.rs` (prérequis en
-   tête du script). Vérifier aussi `map_forces` dans `Layout` (`LuaForce::LuaForce`).
+   `python3 tools/probe/site_data.py <factorio> crates/fmm-probe/src/sites/data_X_Y_Z.rs`
+   (prérequis en tête du script), et ajouter la table avec son build ID à `SITE_TABLES`. Sans
+   table, les events de ces points arrivent avec leur seul nom (les hooks spécifiques, eux,
+   gardent leurs données sur la même branche). Vérifier aussi `map_forces` dans `Layout` (`LuaForce::LuaForce`).
 3. Pour réactiver les hooks spécifiques : revérifier chaque offset de `Layout` dans la fonction
    du jeu citée en commentaire (les getters Lua `LuaEntity::luaReadName`,
    `LuaGameScript::luaReadTick`… montrent directement les chaînes d'accès), puis mettre à jour

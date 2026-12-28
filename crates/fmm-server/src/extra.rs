@@ -91,12 +91,16 @@ async fn players_get(State(app): State<App>, _u: User) -> Json<Value> {
                 "sessions": p.sessions,
                 "playtime": p.playtime + p.joined_at.map(|j| t.saturating_sub(j)).unwrap_or(0),
                 "online": online.contains(n),
+                "joined_at": p.joined_at,
+                "deaths": p.deaths,
+                "causes": p.causes,
+                "recent": p.recent,
             })
         })
         .collect();
     // Joueurs connectés avant le suivi (redémarrage du manager pendant la partie).
     for p in online.iter().filter(|p| !db.players.contains_key(*p)) {
-        known.push(json!({ "username": p, "first_seen": t, "last_seen": t, "sessions": 1, "playtime": 0, "online": true }));
+        known.push(json!({ "username": p, "first_seen": t, "last_seen": t, "sessions": 1, "playtime": 0, "online": true, "joined_at": t, "deaths": 0, "causes": {}, "recent": [] }));
     }
     Json(json!({ "known": known, "lists": db.lists }))
 }
@@ -625,11 +629,14 @@ async fn updates(State(app): State<App>, u: User) -> ApiResult {
 // ---------------------------------------------------------------- modpack d'une save
 
 #[derive(Clone, Deserialize)]
-struct WantedMod {
-    name: String,
-    version: String,
+pub(crate) struct WantedMod {
+    pub name: String,
+    pub version: String,
     #[serde(default = "yes")]
-    enabled: bool,
+    pub enabled: bool,
+    /// Absent : l'épinglage du mod ne change pas.
+    #[serde(default)]
+    pub pinned: Option<bool>,
 }
 
 fn yes() -> bool {
@@ -647,6 +654,7 @@ fn new_mod(w: &WantedMod, added: bool) -> SaveMod {
         message: String::new(),
         enabled: w.enabled,
         added,
+        pinned: w.pinned.unwrap_or(false),
     }
 }
 
@@ -673,6 +681,7 @@ async fn save_mods_put(State(app): State<App>, u: User, Path(id): Path<String>, 
     let rec = app.update(|db| {
         let s = db.saves.iter_mut().find(|s| s.id == id)?;
         let mut changes = Vec::new();
+        let before = s.mods.clone();
         s.mods.retain_mut(|m| match list.iter().find(|w| w.name == m.name) {
             Some(w) => {
                 if m.status != ModStatus::Builtin && w.version != m.wanted() {
@@ -685,6 +694,7 @@ async fn save_mods_put(State(app): State<App>, u: User, Path(id): Path<String>, 
                     changes.push(format!("{} {}", m.name, if w.enabled { "activé" } else { "désactivé" }));
                 }
                 m.enabled = w.enabled;
+                m.pinned = w.pinned.unwrap_or(m.pinned);
                 true
             }
             // Mod intégré absent de la liste (l'interface n'envoie pas forcément `core` ou
@@ -711,9 +721,10 @@ async fn save_mods_put(State(app): State<App>, u: User, Path(id): Path<String>, 
             changes.push("recycler réactivé (requis par les DLC)".into());
         }
         saves::refresh_status(&app, s);
-        Some((s.clone(), changes))
+        Some((s.clone(), changes, before))
     })?;
-    let (rec, changes) = rec.ok_or_else(|| ApiError::not_found("save"))?;
+    let (rec, changes, before) = rec.ok_or_else(|| ApiError::not_found("save"))?;
+    crate::modcheck::remember(&app, &id, user(&u), &before, &rec.mods);
     app.audit(user(&u), "pack.change", &rec.name, json!({ "changes": changes.join(", "), "next_restart": pending_restart }));
     if pending_restart && !changes.is_empty() {
         app.game.push("manager", format!("Mods de la save modifiés : effectifs au prochain redémarrage ({})", changes.join(", ")));
@@ -749,7 +760,7 @@ async fn new_game(State(app): State<App>, u: User, Json(b): Json<NewGame>) -> Ap
     if name.is_empty() {
         return Err(ApiError::bad("nom de partie requis"));
     }
-    let mut mods: Vec<SaveMod> = vec![new_mod(&WantedMod { name: "base".into(), version: b.version.clone(), enabled: true }, false)];
+    let mut mods: Vec<SaveMod> = vec![new_mod(&WantedMod { name: "base".into(), version: b.version.clone(), enabled: true, pinned: None }, false)];
     for w in b.mods.iter().filter(|w| w.name != "base") {
         if !is_builtin(&w.name, &[]) && w.version.parse::<Version>().is_err() {
             return Err(ApiError::bad(format!("version invalide pour {}", w.name)));
@@ -767,12 +778,15 @@ async fn new_game(State(app): State<App>, u: User, Json(b): Json<NewGame>) -> Ap
         size: 0,
         uploaded_at: now(),
         last_played: None,
-        headless_version: Some(b.version.clone()),
+        headless_version: None,
         mods,
         creating: true,
         schedule: app.db().settings.schedule_defaults.for_new_save(),
         files: Default::default(),
         pending_runtime: Default::default(),
+        upgrade_blocked: None,
+        upgrade_accepted: None,
+        map_manual: false,
     };
     saves::refresh_status(&app, &mut rec);
     let base = crate::modinfo::game_base_input(&b.version, &b.mods.iter().map(|w| (w.name.clone(), w.version.clone(), w.enabled)).collect::<Vec<_>>());

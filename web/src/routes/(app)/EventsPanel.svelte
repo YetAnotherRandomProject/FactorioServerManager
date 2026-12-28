@@ -3,19 +3,30 @@
 	import {
 		Archive,
 		ArchiveX,
+		Ban,
 		CircleArrowUp,
+		CloudOff,
 		Cpu,
+		DoorOpen,
+		FlaskConical,
+		FlaskRound,
+		Gauge,
+		HardDrive,
 		History,
 		LogIn,
 		LogOut,
 		PackageX,
 		Play,
+		Rocket,
 		RotateCw,
 		Save,
 		Skull,
 		Square,
-		SquareCheck
+		SquareCheck,
+		Trophy,
+		UserCheck
 	} from '@lucide/svelte';
+	import { mode } from '#lib/api/mode.ts';
 	import { clock } from '#lib/clock.svelte.ts';
 	import { formatBytes, formatDate, formatRelative, t } from '#lib/i18n/index.ts';
 	import { eventText, server } from '#lib/mock/instance.svelte.ts';
@@ -36,17 +47,30 @@
 		headless: [Cpu, 'info'],
 		mod_vanished: [PackageX, 'warn'],
 		activate: [SquareCheck, 'info'],
-		autosave: [Save, 'neutral']
+		autosave: [Save, 'neutral'],
+		death: [Skull, 'warn'],
+		research: [FlaskConical, 'ok'],
+		research_started: [FlaskRound, 'neutral'],
+		rocket: [Rocket, 'info'],
+		achievement: [Trophy, 'ok'],
+		kicked: [DoorOpen, 'warn'],
+		banned: [Ban, 'error'],
+		unbanned: [UserCheck, 'info'],
+		ups_low: [Gauge, 'warn'],
+		disk_low: [HardDrive, 'error'],
+		upgrade_blocked: [CircleArrowUp, 'warn'],
+		remote_failed: [CloudOff, 'error'],
+		migration: [CircleArrowUp, 'ok']
 	};
 
 	/**
-	 * Plus de copies de sauvegarde à part : les échecs de copie ne sont plus affichés, et une
+	 * Maquette : plus de copies de sauvegarde à part : les échecs de copie ne sont plus affichés, et une
 	 * sauvegarde planifiée réussie est présentée comme telle (elle est rangée avec la save).
 	 */
-	const events = $derived(server.events.filter((e) => e.kind !== 'backup_failed').slice(0, 14));
+	const events = $derived(server.events.filter((e) => mode.live || e.kind !== 'backup_failed').slice(0, 60));
 
 	function text(event: ServerEvent): string {
-		if (event.kind === 'backup') {
+		if (!mode.live && event.kind === 'backup') {
 			const size = event.message.params?.size;
 			return t('dashboard.events.scheduledSave', { size: typeof size === 'number' ? formatBytes(size) : '—' });
 		}
@@ -80,6 +104,8 @@
 	.events {
 		margin: 0;
 		padding: var(--sp-1) 0;
+		max-height: 460px;
+		overflow: auto;
 	}
 
 	.event {

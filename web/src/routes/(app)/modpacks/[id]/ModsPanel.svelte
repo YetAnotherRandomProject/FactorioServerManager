@@ -1,16 +1,15 @@
 <!--
-	Tableau des mods d'un pack (PLAN.md §6.2) : version, source (portail, serveur ou patché),
-	statut sur le portail, licence, SHA1 court, CRC, épinglage. En édition, les changements
-	s'accumulent dans un brouillon puis passent par la boîte d'aperçu.
+	Tableau des mods d'un pack (PLAN.md §6.2) : version, état et épinglage ; source, licence,
+	SHA1 et CRC sont dans la fiche du mod. Les changements s'accumulent dans un brouillon puis
+	passent par la boîte d'aperçu ; l'épinglage est enregistré tout de suite.
 -->
 <script lang="ts">
 	import {
 		ArrowUpCircle,
 		Ban,
-		CircleAlert,
 		Eye,
-		FileWarning,
 		History,
+		ListChecks,
 		Package,
 		Pin,
 		PinOff,
@@ -19,16 +18,16 @@
 		PowerOff,
 		Replace,
 		Search,
-		ShieldAlert,
 		Trash,
 		Undo2
 	} from '@lucide/svelte';
-	import { shortHash, t } from '#lib/i18n/index.ts';
+	import { t } from '#lib/i18n/index.ts';
+	import { concerns, type CheckPlan } from '#lib/mock/modcheck.ts';
 	import type { PackRow } from '#lib/mock/modpacks-majs.ts';
 	import type { Pack } from '#lib/mock/types.ts';
-	import { Badge, Button, Checkbox, EmptyState, IconButton, Menu, Panel, Segmented, Table, TextInput, Tooltip } from '#lib/ui/index.ts';
-	import type { Column, MenuItem } from '#lib/ui/types.ts';
-	import { CHANGE_STATUS, PORTAL_STATUS, SOURCE_STATUS, formatCrc, sourceLabel, tm } from '../labels.ts';
+	import { Badge, Button, Checkbox, EmptyState, IconButton, Menu, Panel, Segmented, Table, TextInput, Tooltip, toast } from '#lib/ui/index.ts';
+	import type { Column, MenuItem, Status } from '#lib/ui/types.ts';
+	import { CHANGE_STATUS, formatCrc, tm } from '../labels.ts';
 	import { packs } from '../packs.svelte.ts';
 
 	type Filter = 'all' | 'issues' | 'changes';
@@ -36,6 +35,8 @@
 	interface Props {
 		pack: Pack;
 		canEdit: boolean;
+		/** Analyse des problèmes du brouillon. */
+		plan: CheckPlan | null;
 		/** Nom du mod sélectionné (liable). */
 		selected?: string | null;
 		onversion: (name: string) => void;
@@ -43,7 +44,7 @@
 		onpreview: () => void;
 	}
 
-	let { pack, canEdit, selected = $bindable(null), onversion, onadd, onpreview }: Props = $props();
+	let { pack, canEdit, plan, selected = $bindable(null), onversion, onadd, onpreview }: Props = $props();
 
 	let query = $state('');
 	let filter = $state<Filter>('all');
@@ -52,16 +53,38 @@
 	const dirty = $derived(packs.isDirty(pack.id));
 	const changeCount = $derived(rows.filter((r) => r.change !== 'same').length);
 
+	interface RowIssue {
+		label: string;
+		hint: string;
+		status: Status;
+	}
+
+	/** Ce qui ne va pas sur chaque ligne : dépendances et conflits d'abord, puis le fichier lui-même. */
+	function issuesOf(r: PackRow): RowIssue[] {
+		if (r.change === 'removed') return [];
+		const out: RowIssue[] = (plan?.issues ?? [])
+			.filter((i) => concerns(i, r.name))
+			.map((i) => ({
+				label: tm(`problems.kind.${i.kind}`),
+				hint: tm(`problems.issue.${i.kind}`, { mod: i.mod, dep: i.dep, requirement: i.requirement, found: i.found }),
+				status: i.kind === 'found_conflict' ? 'warn' : 'error'
+			}));
+		// Un mod désactivé n'est ni chargé ni distribué : son fichier n'a pas d'importance.
+		if (!r.entry.enabled) return out;
+		if (r.source === 'missing') out.push({ label: tm('detail.mods.unresolved'), hint: tm('detail.mods.unresolvedHint'), status: 'error' });
+		else if (r.restrictive && !r.licenseAck) out.push({ label: tm('detail.mods.restrictive'), hint: tm('detail.mods.licenseToConfirm'), status: 'warn' });
+		else if (!r.servable) out.push({ label: tm('detail.issue.notServableTitle'), hint: tm('detail.issue.notServableText'), status: 'warn' });
+		if (r.portalStatus === 'mod_deleted' || r.portalStatus === 'version_deleted')
+			out.push({ label: t(`common.portalStatus.${r.portalStatus}`), hint: r.servable ? tm('detail.issue.goneServed') : tm('detail.issue.goneNotServed'), status: 'warn' });
+		if (r.hashMismatch) out.push({ label: tm('detail.mods.hashMismatch'), hint: tm('detail.mods.hashMismatchHint'), status: 'warn' });
+		if (r.crcMismatch) out.push({ label: tm('detail.mods.crcMismatch'), hint: tm('detail.mods.crcMismatchHint', { header: formatCrc(r.crcMismatch.headerCrc) }), status: 'error' });
+		return out;
+	}
+
+	const rowIssues = $derived(new Map(rows.map((r) => [r.name, issuesOf(r)])));
+
 	function hasIssue(r: PackRow): boolean {
-		return (
-			r.source === 'missing' ||
-			r.hashMismatch ||
-			!!r.crcMismatch ||
-			(r.restrictive && !r.licenseAck) ||
-			!r.servable ||
-			r.portalStatus === 'mod_deleted' ||
-			r.portalStatus === 'version_deleted'
-		);
+		return !!rowIssues.get(r.name)?.length;
 	}
 
 	const issueCount = $derived(rows.filter(hasIssue).length);
@@ -89,8 +112,9 @@
 		edit((mods) => mods.map((m) => (m.name === name ? { ...m, enabled } : m)));
 	}
 
-	function togglePin(name: string) {
-		edit((mods) => mods.map((m) => (m.name === name ? { ...m, pinned: !m.pinned } : m)));
+	async function togglePin(r: PackRow) {
+		const pinned = !r.entry.pinned;
+		if (await packs.setPinned(pack.id, r.name, pinned)) toast.info(tm(pinned ? 'detail.mods.pinDone' : 'detail.mods.unpinDone', { name: r.name, version: r.entry.version }));
 	}
 
 	function remove(name: string) {
@@ -114,7 +138,7 @@
 				r.entry.enabled
 					? { label: t('common.actions.disable'), icon: PowerOff, onclick: () => toggle(r.name, false) }
 					: { label: t('common.actions.enable'), icon: Power, onclick: () => toggle(r.name, true) },
-				{ label: r.entry.pinned ? t('common.actions.unpin') : t('common.actions.pin'), icon: r.entry.pinned ? PinOff : Pin, onclick: () => togglePin(r.name) }
+				{ label: r.entry.pinned ? t('common.actions.unpin') : t('common.actions.pin'), icon: r.entry.pinned ? PinOff : Pin, onclick: () => togglePin(r) }
 			);
 		}
 		items.push({ label: tm('detail.mods.inRepository'), icon: Package, href: `/mods?q=${encodeURIComponent(r.name)}` });
@@ -125,20 +149,15 @@
 
 	function rowClass(r: PackRow): string {
 		if (r.change === 'removed' || !r.entry.enabled) return 'muted';
-		if (r.source === 'missing' || !r.servable) return 'error';
-		if (hasIssue(r)) return 'warn';
-		return '';
+		const list = rowIssues.get(r.name) ?? [];
+		return list.some((i) => i.status === 'error') ? 'error' : list.length ? 'warn' : '';
 	}
 
 	const columns = $derived<Column<PackRow>[]>([
 		{ key: 'enabled', label: '', cell: enabledCell, width: '36px', align: 'center' },
 		{ key: 'name', label: t('common.fields.name'), sortable: true, sortValue: (r) => r.title.toLowerCase(), cell: nameCell },
 		{ key: 'version', label: t('common.fields.version'), sortable: true, sortValue: (r) => r.entry.version, cell: versionCell, width: '170px' },
-		{ key: 'source', label: t('common.fields.source'), sortable: true, sortValue: (r) => r.source, cell: sourceCell, width: '110px' },
-		{ key: 'portal', label: tm('detail.mods.portal'), sortable: true, sortValue: (r) => r.portalStatus ?? '', cell: portalCell, width: '170px', hideOnNarrow: true },
-		{ key: 'license', label: t('common.fields.license'), sortable: true, sortValue: (r) => r.licenseTitle, cell: licenseCell, width: '160px', hideOnNarrow: true },
-		{ key: 'sha1', label: t('common.fields.sha1'), cell: sha1Cell, width: '100px' },
-		{ key: 'crc', label: t('common.fields.crc'), cell: crcCell, width: '100px', hideOnNarrow: true },
+		{ key: 'state', label: tm('detail.mods.state'), sortable: true, sortValue: (r) => -(rowIssues.get(r.name)?.length ?? 0), cell: stateCell, width: '260px' },
 		{ key: 'actions', label: '', cell: actionsCell, width: '76px', align: 'right' }
 	]);
 </script>
@@ -157,6 +176,7 @@
 		<span class="title-line">
 			<button type="button" class="link strong" onclick={() => (selected = r.name)}>{r.title}</button>
 			{#if r.change !== 'same'}<Badge status={CHANGE_STATUS[r.change]} dot>{t(`common.ui.diff.${r.change}`)}</Badge>{/if}
+			{#if r.entry.pinned}<Badge status="info" icon={Pin}>{tm('detail.mods.pinned')}</Badge>{/if}
 			{#if !r.entry.enabled && r.change !== 'removed'}<Badge status="neutral">{t('common.status.disabled')}</Badge>{/if}
 		</span>
 		<span class="mono dim small">{r.name} · {r.author}</span>
@@ -177,53 +197,14 @@
 	</span>
 {/snippet}
 
-{#snippet sourceCell(r: PackRow)}
-	<Tooltip text={tm(`source.hint.${r.source}`, { from: r.file?.patchedFrom ?? '' })}>
-		<Badge status={SOURCE_STATUS[r.source]}>{sourceLabel(r.source)}</Badge>
-	</Tooltip>
-{/snippet}
-
-{#snippet portalCell(r: PackRow)}
-	{#if r.portalStatus}
-		<Badge status={PORTAL_STATUS[r.portalStatus]} dot>{t(`common.portalStatus.${r.portalStatus}`)}</Badge>
-	{:else if r.resolution}
-		<Badge status="error" dot>{tm(`resolution.${r.resolution.status}`)}</Badge>
-	{:else}
-		<span class="dim">—</span>
-	{/if}
-{/snippet}
-
-{#snippet licenseCell(r: PackRow)}
-	<span class="licence">
-		<span class="ellipsis">{r.licenseTitle}</span>
-		{#if r.restrictive}
-			<Tooltip text={r.licenseAck ? tm('detail.mods.licenseAcked', { by: r.licenseAck.by }) : tm('detail.mods.licenseToConfirm')}>
-				<Badge status={r.licenseAck ? 'neutral' : 'warn'} icon={ShieldAlert}>{tm('detail.mods.restrictive')}</Badge>
-			</Tooltip>
-		{/if}
+{#snippet stateCell(r: PackRow)}
+	<span class="state">
+		{#each rowIssues.get(r.name) ?? [] as i, n (n)}
+			<Tooltip text={i.hint}><Badge status={i.status}>{i.label}</Badge></Tooltip>
+		{:else}
+			{#if r.entry.enabled && r.change !== 'removed'}<Badge status="ok" dot>{tm('detail.mods.stateOk')}</Badge>{/if}
+		{/each}
 	</span>
-{/snippet}
-
-{#snippet sha1Cell(r: PackRow)}
-	{#if r.entry.sha1}
-		<span class="mono">{shortHash(r.entry.sha1)}</span>
-		{#if r.hashMismatch}
-			<Tooltip text={tm('detail.mods.hashMismatchHint')}><span class="warn-icon"><FileWarning size={14} aria-label={tm('detail.mods.hashMismatch')} /></span></Tooltip>
-		{/if}
-	{:else}
-		<Tooltip text={tm('detail.mods.unresolvedHint')}><Badge status="error">{tm('detail.mods.unresolved')}</Badge></Tooltip>
-	{/if}
-{/snippet}
-
-{#snippet crcCell(r: PackRow)}
-	{#if r.crc !== null}
-		<span class="mono">{formatCrc(r.crc)}</span>
-		{#if r.crcMismatch}
-			<Tooltip text={tm('detail.mods.crcMismatchHint', { header: formatCrc(r.crcMismatch.headerCrc) })}><span class="error-icon"><CircleAlert size={14} aria-label={tm('detail.mods.crcMismatch')} /></span></Tooltip>
-		{/if}
-	{:else}
-		<Tooltip text={tm('detail.mods.crcPending')}><span class="dim">—</span></Tooltip>
-	{/if}
 {/snippet}
 
 {#snippet actionsCell(r: PackRow)}
@@ -235,7 +216,7 @@
 				size="sm"
 				pressed={r.entry.pinned}
 				disabled={!canEdit}
-				onclick={() => togglePin(r.name)}
+				onclick={() => togglePin(r)}
 			/>
 		{:else}
 			<Ban size={14} class="dim" aria-hidden="true" />
@@ -258,7 +239,7 @@
 					<Button size="sm" icon={Undo2} onclick={() => packs.discardDraft(pack.id)}>{tm('detail.mods.discard')}</Button>
 				{/if}
 				<Button size="sm" icon={Plus} onclick={onadd}>{tm('detail.mods.add')}</Button>
-				<Button size="sm" variant="primary" icon={Eye} disabled={!dirty} onclick={onpreview}>{tm('detail.mods.preview', { count: changeCount })}</Button>
+				<Button size="sm" variant="primary" icon={ListChecks} disabled={!dirty} onclick={onpreview}>{tm('detail.mods.preview', { count: changeCount })}</Button>
 			{/if}
 		</div>
 		<Table
@@ -342,8 +323,13 @@
 		font-size: var(--fs-xs);
 	}
 
+	.state {
+		display: inline-flex;
+		flex-wrap: wrap;
+		gap: var(--sp-1);
+	}
+
 	.version,
-	.licence,
 	.row-actions {
 		display: inline-flex;
 		align-items: center;
@@ -361,24 +347,5 @@
 	.latest {
 		display: inline-flex;
 		color: var(--c-info);
-	}
-
-	.warn-icon {
-		display: inline-flex;
-		color: var(--c-warn);
-		vertical-align: middle;
-	}
-
-	.error-icon {
-		display: inline-flex;
-		color: var(--c-error);
-		vertical-align: middle;
-	}
-
-	.ellipsis {
-		overflow: hidden;
-		text-overflow: ellipsis;
-		white-space: nowrap;
-		max-width: 9em;
 	}
 </style>

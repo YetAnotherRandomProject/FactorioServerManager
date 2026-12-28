@@ -9,7 +9,12 @@ use iced_x86::{Decoder, DecoderOptions, FlowControl, Mnemonic, OpKind, Register}
 use std::ops::Range;
 
 mod data;
-pub use data::SITE_DATA;
+mod data_2_1_28;
+
+/// Une table par build analysée : les adresses et les registres changent à chaque compilation.
+type SiteData = &'static [(u64, &'static [Field])];
+const SITE_TABLES: &[(&str, SiteData)] =
+    &[("e93d31440401267e2011d5779970c3a0441c6d94", data::SITE_DATA), ("8e96f86fca72e243949cba5b637b309aee0c84dd", data_2_1_28::SITE_DATA)];
 
 /// Une opération du chemin vers une valeur, évalué sur une pile : registre ou adresse dans la
 /// pile au point d'émission, lecture mémoire, addition.
@@ -61,11 +66,11 @@ pub struct Field {
     pub extra: &'static [Op],
 }
 
-/// Champs relevés pour le point d'émission d'adresse (non relogée) `at`.
-pub fn fields_at(at: usize) -> &'static [Field] {
-    SITE_DATA
-        .binary_search_by_key(&(at as u64), |&(a, _)| a)
-        .map_or(&[], |k| SITE_DATA[k].1)
+/// Champs relevés pour le point d'émission d'adresse (non relogée) `at` ; aucun pour une build
+/// qui n'a pas été analysée (l'event arrive alors avec son nom et son tick).
+pub fn fields_at(build: &str, at: usize) -> &'static [Field] {
+    let Some((_, table)) = SITE_TABLES.iter().find(|(b, _)| *b == build) else { return &[] };
+    table.binary_search_by_key(&(at as u64), |&(a, _)| a).map_or(&[], |k| table[k].1)
 }
 
 /// Lecture sûre de la mémoire du jeu : une adresse invalide donne `None` au lieu d'un crash

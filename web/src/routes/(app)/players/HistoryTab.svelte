@@ -16,9 +16,10 @@
 
 	interface Props {
 		onadd: (kind: PlayerListKind, name?: string) => void;
+		onopen: (name: string) => void;
 	}
 
-	let { onadd }: Props = $props();
+	let { onadd, onopen }: Props = $props();
 
 	type View = 'sessions' | 'known';
 
@@ -219,7 +220,7 @@
 		{/if}
 		<p class="dim note">{t('mods-joueurs.players.history.note')}</p>
 	{:else}
-		<Table columns={knownColumns} rows={knownRows} rowKey={(p) => p.username} bind:sortKey={knownSortKey} bind:sortDir={knownSortDir} maxHeight="520px" caption={t('mods-joueurs.players.history.known')}>
+		<Table columns={knownColumns} rows={knownRows} rowKey={(p) => p.username} selectable selected={null} onselect={(p) => onopen(p.username)} bind:sortKey={knownSortKey} bind:sortDir={knownSortDir} maxHeight="520px" caption={t('mods-joueurs.players.history.known')}>
 			{#snippet empty()}
 				<EmptyState compact icon={Search} title={t('mods-joueurs.players.noMatch', { query })} />
 			{/snippet}

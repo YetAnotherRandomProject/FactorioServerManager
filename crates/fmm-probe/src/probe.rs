@@ -14,12 +14,17 @@ use std::io::{BufWriter, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
 use std::time::{Duration, Instant};
 
-/// Build ID du headless Linux x86_64 2.1.25, dont les offsets ci-dessous ont été vérifiés.
+/// Build ID du headless Linux x86_64 2.1.25, dont les offsets ci-dessous ont été vérifiés. Ils
+/// servent aussi aux autres versions de la branche `LAYOUT_BRANCH` (les mises à jour mineures n'y
+/// touchent pas), avec des lectures sûres et un contrôle au démarrage (voir `check_tick`).
 const LAYOUT_BUILD: &str = "e93d31440401267e2011d5779970c3a0441c6d94";
+
+/// Branche annoncée par le manager (`FMM_PROBE_BRANCH`) pour laquelle les offsets sont repris.
+const LAYOUT_BRANCH: &str = "2.1";
 
 /// Offsets lus au désassemblage (le DWARF du jeu ne contient pas ses types). Entre parenthèses :
 /// la fonction du jeu où l'accès a été relevé.
@@ -191,6 +196,8 @@ const SYMBOLS: usize = HOOKS + TABLES.len();
 
 /// Taille de la file entre le jeu et le thread d'envoi.
 const QUEUE: usize = 65_536;
+/// Intervalle entre deux mesures des UPS (`probe_stats`).
+const STATS_EVERY: Duration = Duration::from_secs(1);
 /// Longueur maximale d'un texte relayé.
 const MAX_TEXT: usize = 4096;
 
@@ -214,6 +221,12 @@ struct Msg {
 
 static TX: OnceLock<SyncSender<Msg>> = OnceLock::new();
 static LAYOUT: OnceLock<&'static Layout> = OnceLock::new();
+/// Faux si le contrôle du tick a montré que les offsets ne valent pas pour cette version.
+static LAYOUT_OK: AtomicBool = AtomicBool::new(true);
+/// Build vérifiée : lectures directes ; sinon chaque lecture passe par `sites::peek`.
+static VERIFIED: AtomicBool = AtomicBool::new(false);
+/// Appels de `Map::runUpdateTick` depuis le départ : les UPS, sans aucun offset.
+static UPDATES: AtomicU64 = AtomicU64::new(0);
 static START: OnceLock<Instant> = OnceLock::new();
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 /// Dernier tick vu à l'entrée de `Map::runUpdateTick`.
@@ -259,9 +272,41 @@ fn now_ms(at: Instant) -> u64 {
     at.duration_since(*START.get_or_init(Instant::now)).as_millis() as u64
 }
 
-/// Lecture d'un champ du jeu. SAFETY : `base` vient du moteur et pointe sur l'objet attendu.
+fn layout() -> Option<&'static Layout> {
+    LAYOUT.get().copied().filter(|_| LAYOUT_OK.load(Relaxed))
+}
+
+/// Lecture d'un champ du jeu (entier ou pointeur). Hors build vérifiée, une adresse illisible
+/// donne zéro au lieu d'un crash. SAFETY : `base` vient du moteur et pointe sur l'objet attendu.
 unsafe fn read<T: Copy>(base: usize, offset: usize) -> T {
-    unsafe { std::ptr::read_unaligned((base + offset) as *const T) }
+    let at = base.wrapping_add(offset);
+    if VERIFIED.load(Relaxed) {
+        return unsafe { std::ptr::read_unaligned(at as *const T) };
+    }
+    let mut buf = [0u8; 8];
+    let n = size_of::<T>();
+    assert!(n <= buf.len());
+    if sites::peek(at, &mut buf[..n]).is_none() {
+        buf = [0; 8];
+    }
+    unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const T) }
+}
+
+/// Le tick lu doit avancer d'un à chaque mise à jour : sinon l'offset de `Map` (et donc sans doute
+/// les autres) a changé, et la sonde s'en tient aux noms des events.
+fn check_tick(tick: u64) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    static BAD: AtomicU64 = AtomicU64::new(0);
+    let n = UPDATES.load(Relaxed);
+    let last = LAST.swap(tick, Relaxed);
+    if n > 1 && n <= 60 && tick != last + 1 && tick != last {
+        BAD.fetch_add(1, Relaxed);
+    }
+    if n == 60 && (BAD.load(Relaxed) > 10 || tick == 0) {
+        LAYOUT_OK.store(false, Relaxed);
+        TICK.store(0, Relaxed);
+        eprintln!("[fmm-probe] champs du jeu déplacés dans cette version : events sans données détaillées");
+    }
 }
 
 /// `std::string` de libstdc++ : pointeur puis longueur.
@@ -273,12 +318,15 @@ fn read_string(s: usize) -> String {
     if ptr.is_null() {
         return String::new();
     }
+    if !VERIFIED.load(Relaxed) {
+        return peek_bytes(ptr as usize, len).unwrap_or_default();
+    }
     let bytes = unsafe { std::slice::from_raw_parts(ptr, len.min(MAX_TEXT)) };
     String::from_utf8_lossy(bytes).into_owned()
 }
 
 fn player_index(player: usize) -> Option<u16> {
-    let layout = LAYOUT.get()?;
+    let layout = layout()?;
     (player != 0).then(|| unsafe { read::<u16>(player, layout.player_index) })
 }
 
@@ -295,7 +343,7 @@ fn push_player(f: &mut Vec<(&'static str, Val)>, player: usize, l: &Layout) {
 /// `Player*` d'après son index (vecteur des joueurs), ou 0.
 fn player_by_index(players_vec: usize, index: u16) -> usize {
     let (begin, end): (usize, usize) = unsafe { (read(players_vec, 0), read(players_vec, 8)) };
-    if begin == 0 || (end - begin) / 8 <= index as usize {
+    if begin == 0 || end.saturating_sub(begin) / 8 <= index as usize {
         return 0;
     }
     unsafe { read(begin, index as usize * 8) }
@@ -348,6 +396,9 @@ fn push_technology(f: &mut Vec<(&'static str, Val)>, tech: usize, l: &Layout) {
 
 fn on_call(i: usize, a: [usize; 4]) {
     let Some(tx) = TX.get() else { return };
+    if i >= SPECIAL0 && SPECIALS[i - SPECIAL0].2 == Special::Tick {
+        UPDATES.fetch_add(1, Relaxed);
+    }
     let at = Instant::now();
     let (ev, fields) = if i < SPECIAL0 {
         let (name, _, arg) = EVENTS[i];
@@ -367,7 +418,7 @@ fn on_call(i: usize, a: [usize; 4]) {
         (name, f)
     } else {
         let (name, _, kind) = SPECIALS[i - SPECIAL0];
-        let Some(l) = LAYOUT.get().copied() else { return };
+        let Some(l) = layout() else { return };
         let Some(f) = special(kind, a, at, l) else { return };
         (name, f)
     };
@@ -393,7 +444,7 @@ extern "C" fn on_site(index: usize, regs: *const u64) {
         // SAFETY : le trampoline passe l'adresse des 15 registres sauvegardés.
         let regs: &[u64; 15] = unsafe { &*(regs as *const [u64; 15]) };
         let mut f = Vec::new();
-        if let Some(l) = LAYOUT.get() {
+        if let Some(l) = layout() {
             for field in fields {
                 site_field(&mut f, field, regs, l);
             }
@@ -485,7 +536,9 @@ fn special(kind: Special, a: [usize; 4], at: Instant, l: &Layout) -> Option<Vec<
     let mut f = Vec::new();
     match kind {
         Special::Tick => {
-            TICK.store(unsafe { read::<u64>(a[0], l.map_tick) }, Relaxed);
+            let tick = unsafe { read::<u64>(a[0], l.map_tick) };
+            TICK.store(tick, Relaxed);
+            check_tick(tick);
             MAP.store(a[0], Relaxed);
             return None;
         }
@@ -629,7 +682,9 @@ fn start() -> Result<(), String> {
         .collect();
 
     let Resolved { build_id, found, sites, refused } = resolve(&exe, &exclude)?;
-    let layout = (build_id == LAYOUT_BUILD).then_some(&LAYOUT_2_1_25);
+    let verified = build_id == LAYOUT_BUILD;
+    VERIFIED.store(verified, Relaxed);
+    let layout = (verified || same_branch()).then_some(&LAYOUT_2_1_25);
     if let Some(l) = layout {
         let _ = LAYOUT.set(l);
     }
@@ -650,8 +705,9 @@ fn start() -> Result<(), String> {
         if exclude.iter().any(|e| e == name) {
             continue;
         }
-        // Les hooks spéciaux lisent des offsets : seulement sur une build vérifiée.
-        if i >= SPECIAL0 && layout.is_none() {
+        // Les hooks spéciaux lisent des offsets : seulement sur une version connue. Celui des
+        // mises à jour reste posé partout : compter ses appels suffit aux UPS.
+        if i >= SPECIAL0 && layout.is_none() && SPECIALS[i - SPECIAL0].2 != Special::Tick {
             continue;
         }
         let Some(addr) = addr else {
@@ -674,7 +730,7 @@ fn start() -> Result<(), String> {
         eprintln!("[fmm-probe] processeur sans XSAVE : points d'émission ignorés");
     } else if layout.is_some() {
         for site in &sites {
-            site_events.push((site.event, sites::fields_at(site.at)));
+            site_events.push((site.event, sites::fields_at(&build_id, site.at)));
             site_at.push(bias + site.at);
         }
     }
@@ -717,6 +773,11 @@ fn start() -> Result<(), String> {
         .spawn(move || writer(rx, &socket, &hello))
         .map_err(|e| format!("thread : {e}"))?;
     Ok(())
+}
+
+/// Le manager lance une version de la branche dont on connaît les offsets.
+fn same_branch() -> bool {
+    std::env::var("FMM_PROBE_BRANCH").is_ok_and(|b| b == LAYOUT_BRANCH)
 }
 
 fn hook_name(i: usize) -> &'static str {
@@ -788,7 +849,7 @@ fn resolve(exe: &Path, exclude: &[String]) -> Result<Resolved, String> {
 
         let mut sites = Vec::new();
         let mut refused = 0;
-        if build_id == LAYOUT_BUILD
+        if (build_id == LAYOUT_BUILD || same_branch())
             && let Some(text) = obj.section_by_name(".text")
             && let Ok(code) = text.data()
         {
@@ -881,6 +942,8 @@ fn writer(rx: Receiver<Msg>, socket: &Path, hello: &str) {
         if writeln!(w, "{hello}").and_then(|_| w.flush()).is_err() {
             continue;
         }
+        let mut stats_at = Instant::now();
+        let mut updates = UPDATES.load(Relaxed);
         'connected: loop {
             let first = match rx.recv_timeout(Duration::from_millis(250)) {
                 Ok(m) => Some(m),
@@ -890,6 +953,16 @@ fn writer(rx: Receiver<Msg>, socket: &Path, hello: &str) {
             for m in first.into_iter().chain(std::iter::from_fn(|| rx.try_recv().ok())) {
                 if writeln!(w, "{}", encode(m)).is_err() {
                     break 'connected;
+                }
+            }
+            let elapsed = stats_at.elapsed();
+            if elapsed >= STATS_EVERY {
+                let n = UPDATES.load(Relaxed);
+                let stats = json!({ "ev": "probe_stats", "tick": TICK.load(Relaxed), "updates": n - updates, "ms": elapsed.as_millis() as u64 });
+                stats_at = Instant::now();
+                updates = n;
+                if writeln!(w, "{stats}").is_err() {
+                    break;
                 }
             }
             let dropped = DROPPED.swap(0, Relaxed);

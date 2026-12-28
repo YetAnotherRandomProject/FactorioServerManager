@@ -6,6 +6,7 @@ import {
 	Cpu,
 	FolderOpen,
 	LayoutDashboard,
+	Map as MapIcon,
 	ListChecks,
 	Package,
 	Settings,
@@ -41,7 +42,8 @@ export const NAV: NavGroup[] = [
 		items: [
 			{ id: 'dashboard', href: '/', labelKey: 'nav.items.dashboard', icon: LayoutDashboard },
 			{ id: 'console', href: '/console', labelKey: 'nav.items.console', icon: SquareTerminal },
-			{ id: 'players', href: '/players', labelKey: 'nav.items.players', icon: Users }
+			{ id: 'players', href: '/players', labelKey: 'nav.items.players', icon: Users },
+			{ id: 'map', href: '/map', labelKey: 'nav.items.map', icon: MapIcon }
 		]
 	},
 	{

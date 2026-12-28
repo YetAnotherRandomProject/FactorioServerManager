@@ -27,9 +27,8 @@ export default {
 			distributedNo: 'Aucun mod distribué (partie arrêtée)',
 			stopTimeout: 'Arrêt propre',
 			stopTimeoutValue: '{seconds} s avant SIGKILL',
-			hostGrace: 'Délai accordé par l’hôte',
-			hostGraceValue: '{seconds} s ({source})',
-			hostGraceWarn: 'Le délai de l’hôte est plus court que l’arrêt propre : en cas d’arrêt du conteneur, la sauvegarde peut être coupée.',
+			hostGrace: 'Arrêt depuis Docker',
+			hostGraceValue: '{seconds} s pour sauvegarder, puis coupure',
 			crashed: 'Le serveur s’est arrêté de façon inattendue (code {code}). Redémarrage automatique : 3 essais en 10 minutes.',
 			newVersionNotice: 'Nouvelle version {version} en attente : les joueurs devront mettre leur jeu à jour après la bascule.'
 		},
@@ -69,7 +68,8 @@ export default {
 			ram: 'RAM de factorio',
 			ramOf: 'sur {total}',
 			ups: 'UPS',
-			upsEstimate: 'estimation à ±1',
+			upsMeasured: 'mesurés dans le jeu',
+			upsWaiting: 'mesure en cours',
 			upsPaused: 'en pause',
 			upsUnavailable: 'indisponible',
 			diskData: 'Disque des données',
@@ -84,7 +84,7 @@ export default {
 			week: '7 jours',
 			cpu: 'CPU (%)',
 			ram: 'RAM de factorio',
-			ups: 'UPS (estimation)',
+			ups: 'UPS (moyenne)',
 			disk: 'Espace disque libre',
 			system: 'Système',
 			game: 'Factorio',
@@ -149,7 +149,7 @@ export default {
 			},
 			upsUnavailable: {
 				title: 'UPS indisponibles',
-				text: 'Le format de la commande /time n’a pas pu être lu.'
+				text: 'La sonde du jeu n’envoie pas de mesures : elle n’existe pas pour les serveurs ARM et peut être coupée par FMM_PROBE=off.'
 			},
 			crashed: {
 				title: 'Le serveur a planté',
@@ -188,9 +188,8 @@ export default {
 			distributedNo: 'No mods distributed (game stopped)',
 			stopTimeout: 'Graceful stop',
 			stopTimeoutValue: '{seconds} s before SIGKILL',
-			hostGrace: 'Host stop grace period',
-			hostGraceValue: '{seconds} s ({source})',
-			hostGraceWarn: 'The host grace period is shorter than the graceful stop: if the container stops, the save may be cut short.',
+			hostGrace: 'Stop from Docker',
+			hostGraceValue: '{seconds} s to save, then killed',
 			crashed: 'The server stopped unexpectedly (code {code}). Automatic restart: 3 attempts within 10 minutes.',
 			newVersionNotice: 'New version {version} pending: players will have to update their game after the switch.'
 		},
@@ -230,7 +229,8 @@ export default {
 			ram: 'Factorio RAM',
 			ramOf: 'of {total}',
 			ups: 'UPS',
-			upsEstimate: '±1 estimate',
+			upsMeasured: 'measured in the game',
+			upsWaiting: 'measuring',
 			upsPaused: 'paused',
 			upsUnavailable: 'unavailable',
 			diskData: 'Data disk',
@@ -245,7 +245,7 @@ export default {
 			week: '7 days',
 			cpu: 'CPU (%)',
 			ram: 'Factorio RAM',
-			ups: 'UPS (estimate)',
+			ups: 'UPS (average)',
 			disk: 'Free disk space',
 			system: 'System',
 			game: 'Factorio',
@@ -310,7 +310,7 @@ export default {
 			},
 			upsUnavailable: {
 				title: 'UPS unavailable',
-				text: 'The output of the /time command could not be read.'
+				text: 'The game probe sends no measurements: it does not exist for ARM servers and can be turned off with FMM_PROBE=off.'
 			},
 			crashed: {
 				title: 'The server crashed',

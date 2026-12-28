@@ -140,7 +140,7 @@
 	const previewTest = $derived(renderDiscordTemplate(locale, 'test', values));
 	const previewSample = $derived(renderDiscordTemplate(locale, sample, values));
 	const sampleColor = $derived(
-		sample === 'crash' || sample === 'backup_failed' ? 'var(--c-red)' : sample === 'start' || sample === 'backup_ok' || sample === 'migration_done' ? 'var(--c-green)' : 'var(--c-orange)'
+		sample === 'crash' || sample === 'backup_failed' || sample === 'remote_failed' || sample === 'disk_low' ? 'var(--c-red)' : sample === 'start' || sample === 'backup_ok' || sample === 'migration_done' ? 'var(--c-green)' : 'var(--c-orange)'
 	);
 </script>
 

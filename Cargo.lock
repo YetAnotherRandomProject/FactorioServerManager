@@ -390,6 +390,7 @@ dependencies = [
  "fmm-core",
  "hex",
  "libc",
+ "png",
  "rand 0.8.8",
  "reqwest",
  "serde",

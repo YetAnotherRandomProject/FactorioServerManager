@@ -178,7 +178,7 @@ pub fn cached(app: &App, key: &str) -> Option<Inspection> {
 
 /// Dossier de travail jetable : mods de `input` liés, `mod-list.json` (avec `extra`, des mods
 /// déjà déposés dans `mods/`), `mod-settings.dat` éventuel et `config.ini`.
-fn prepare_work(app: &App, input: &Input, work: &std::path::Path, extra: &[&str]) -> Result<(PathBuf, PathBuf, Vec<(String, PathBuf)>)> {
+pub fn prepare_work(app: &App, input: &Input, work: &std::path::Path, extra: &[&str]) -> Result<(PathBuf, PathBuf, Vec<(String, PathBuf)>)> {
     let mods_dir = work.join("mods");
     std::fs::create_dir_all(&mods_dir)?;
     let mut zips = Vec::new();
@@ -210,8 +210,30 @@ write-data={}
 }
 
 /// Lance le jeu sur le dossier de travail ; renvoie (succès, dernière ligne utile de la sortie).
-fn run_factorio(exe: &std::path::Path, work: &std::path::Path, mods_dir: &std::path::Path, config: &std::path::Path, args: &[&str], progress: &dyn Fn(String)) -> Result<(bool, String)> {
-    let mut child = std::process::Command::new(exe)
+pub fn run_factorio(exe: &std::path::Path, work: &std::path::Path, mods_dir: &std::path::Path, config: &std::path::Path, args: &[&str], progress: &dyn Fn(String)) -> Result<(bool, String)> {
+    run_lines(exe, work, mods_dir, config, args, progress, &mut |_| false)
+}
+
+/// Comme `run_factorio` ; `take` reçoit chaque ligne et renvoie vrai pour celles qu'il garde.
+pub fn run_lines(
+    exe: &std::path::Path,
+    work: &std::path::Path,
+    mods_dir: &std::path::Path,
+    config: &std::path::Path,
+    args: &[&str],
+    progress: &dyn Fn(String),
+    take: &mut dyn FnMut(&str) -> bool,
+) -> Result<(bool, String)> {
+    use std::os::unix::process::CommandExt;
+    let mut cmd = std::process::Command::new(exe);
+    // La partie en cours passe avant.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::nice(10);
+            Ok(())
+        });
+    }
+    let mut child = cmd
         .arg("--config")
         .arg(config)
         .arg("--mod-directory")
@@ -229,6 +251,9 @@ fn run_factorio(exe: &std::path::Path, work: &std::path::Path, mods_dir: &std::p
     if let Some(out) = child.stdout.take() {
         use std::io::BufRead;
         for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+            if take(&line) {
+                continue;
+            }
             if let Some(m) = steps.feed(&line) {
                 progress(format!("Factorio : {m}"));
             }

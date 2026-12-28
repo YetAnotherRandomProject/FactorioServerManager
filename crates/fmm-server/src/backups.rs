@@ -73,8 +73,9 @@ pub fn spawn_scheduler(app: App) {
                 let id = app.game.state().save_id.unwrap_or_default();
                 crate::notify::send(&app, "backup_failed", &[("save", &crate::notify::save_name(&app, &id)), ("detail", &format!("{e:#}"))]);
             }
-            switch_when_empty(&app);
-            restart_when_empty(&app);
+            switch_when_empty(&app).await;
+            restart_when_empty(&app).await;
+            crate::remote::run_due(&app);
         }
     });
 }
@@ -101,27 +102,50 @@ async fn run_once(app: &App) -> Result<()> {
 }
 
 /// Bascule de version différée : redémarre la partie dès qu'il n'y a plus de joueur.
-fn switch_when_empty(app: &App) {
+async fn switch_when_empty(app: &App) {
     let st = app.game.state();
-    let branch = st.version.as_deref().map(crate::state::branch_of);
-    let mut pending = crate::api::SWITCH_WHEN_EMPTY.lock().unwrap();
-    if st.status != Status::Running {
+    if st.status != Status::Running || !st.players.is_empty() {
         return;
     }
-    let Some(branch) = branch.filter(|b| pending.contains(b)) else { return };
-    if !st.players.is_empty() {
+    let Some(running) = st.version.clone() else { return };
+    let branch = crate::state::branch_of(&running);
+    let asked = crate::api::SWITCH_WHEN_EMPTY.lock().unwrap().contains(&branch);
+    if !asked && !newer_ready(app, st.save_id.as_deref(), &running) {
         return;
     }
-    pending.retain(|b| *b != branch);
-    drop(pending);
-    app.game.push("manager", format!("Serveur vide : redémarrage sur la nouvelle version {branch}"));
-    if let Err(e) = crate::api::restart_game(app) {
-        app.game.push("error", format!("Redémarrage impossible : {}", e.1));
+    let forget = || crate::api::SWITCH_WHEN_EMPTY.lock().unwrap().retain(|b| *b != branch);
+    let save = app.db().saves.iter().find(|s| Some(&s.id) == st.save_id.as_ref()).cloned();
+    let next = save.and_then(|s| crate::upgrade::next_version(app, &s.id, &running).map(|v| (s, v)));
+    let Some((save, next)) = next else { return forget() };
+    // Déjà refusée avec ces mods : nouvel essai seulement si les mods ou la version changent.
+    if crate::upgrade::is_blocked(app, &save, &next) {
+        return forget();
     }
+    // Le jeu lui-même doit confirmer que personne n'est connecté.
+    if !crate::players::confirmed_empty(app).await {
+        return;
+    }
+    // En arrière-plan : le test des mods ne doit pas retarder les sauvegardes planifiées.
+    tokio::spawn(crate::upgrade::switch(app.clone(), true));
+}
+
+/// Politique « dès que le serveur est vide » : une version plus récente que celle de la partie en
+/// cours est-elle installée ?
+fn newer_ready(app: &App, save_id: Option<&str>, running: &str) -> bool {
+    let save = {
+        let db = app.db();
+        if !db.settings.switch_when_empty {
+            return false;
+        }
+        db.saves.iter().find(|s| Some(s.id.as_str()) == save_id).cloned()
+    };
+    let version = |v: &str| v.parse::<fmm_core::version::Version>().ok();
+    save.and_then(|s| crate::headless::pick_installed(app, &s.game_version, s.headless_version.as_deref()))
+        .is_some_and(|next| version(&next) > version(running))
 }
 
 /// Réglages qui ne s'appliquent qu'au lancement : redémarre la partie dès qu'il n'y a plus de joueur.
-fn restart_when_empty(app: &App) {
+async fn restart_when_empty(app: &App) {
     use std::sync::atomic::Ordering;
     let flag = &crate::api::RESTART_WHEN_EMPTY;
     let st = app.game.state();
@@ -132,9 +156,10 @@ fn restart_when_empty(app: &App) {
         }
         return;
     }
-    if !st.players.is_empty() || !flag.swap(false, Ordering::SeqCst) {
+    if !st.players.is_empty() || !flag.load(Ordering::SeqCst) || !crate::players::confirmed_empty(app).await {
         return;
     }
+    flag.store(false, Ordering::SeqCst);
     app.game.push("manager", "Serveur vide : redémarrage pour appliquer les nouveaux réglages".to_string());
     if let Err(e) = crate::api::restart_game(app) {
         app.game.push("error", format!("Redémarrage impossible : {}", e.1));

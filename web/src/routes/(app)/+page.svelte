@@ -22,10 +22,11 @@
 		if (!server.isRunning) return { value: '—', hint: t('common.status.stopped') };
 		if (!server.upsAvailable) return { value: '—', hint: t('dashboard.tiles.upsUnavailable') };
 		const v = latest?.ups;
-		if (v === null || v === undefined || v === 0) return { value: '0', hint: t('dashboard.tiles.upsPaused') };
+		if (v === null || v === undefined) return { value: '—', hint: t('dashboard.tiles.upsWaiting') };
+		if (v < 0.5) return { value: '0', hint: t('dashboard.tiles.upsPaused') };
 		return {
 			value: formatNumber(v, { maximumFractionDigits: 0 }),
-			hint: t('dashboard.tiles.upsEstimate'),
+			hint: t('dashboard.tiles.upsMeasured'),
 			status: v >= 58 ? 'ok' : v >= 45 ? 'warn' : 'error'
 		};
 	});

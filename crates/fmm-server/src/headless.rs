@@ -91,6 +91,14 @@ fn parse_archive_versions(html: &str) -> Vec<Version> {
     out
 }
 
+/// Relit factorio.com sans attendre l'expiration du cache.
+fn refresh(app: &App) -> Result<()> {
+    cached(app, "latest-releases.json", LATEST, Duration::ZERO)?;
+    cached(app, "archive.html", ARCHIVE_PAGE, Duration::ZERO)?;
+    cached(app, "sha256sums.txt", SHA256SUMS, Duration::ZERO)?;
+    Ok(())
+}
+
 /// Catalogue de toutes les versions publiées, de la plus récente à la plus ancienne.
 pub fn catalog(app: &App) -> Result<Catalog> {
     let latest: Latest = serde_json::from_str(&cached(app, "latest-releases.json", LATEST, Duration::from_secs(600))?)?;
@@ -176,6 +184,19 @@ pub fn executable(app: &App, version: &str) -> Option<PathBuf> {
     std::fs::read_dir(&bin).ok()?.flatten().map(|e| e.path().join("factorio")).find(|p| p.is_file())
 }
 
+/// Versions installées, de la plus récente à la plus ancienne (sans mesurer leur taille).
+fn installed_versions(app: &App) -> Vec<Version> {
+    let mut out: Vec<Version> = std::fs::read_dir(app.cfg.headless_dir())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_string_lossy().parse::<Version>().ok())
+        .filter(|v| executable(app, &v.to_string()).is_some())
+        .collect();
+    out.sort_by(|a, b| b.cmp(a));
+    out
+}
+
 pub fn installed(app: &App) -> Vec<Installed> {
     let mut out: Vec<Installed> = std::fs::read_dir(app.cfg.headless_dir())
         .into_iter()
@@ -232,11 +253,7 @@ pub fn pick_installed(app: &App, save_version: &str, wanted: Option<&str>) -> Op
     {
         return Some(p);
     }
-    installed(app)
-        .into_iter()
-        .filter(|i| i.branch == branch && i.version.parse::<Version>().is_ok_and(|v| v >= save_v))
-        .map(|i| i.version)
-        .next()
+    installed_versions(app).into_iter().find(|v| *v >= save_v && branch_of(&v.to_string()) == branch).map(|v| v.to_string())
 }
 
 /// Version à installer pour une save : la plus récente publiée de sa branche.
@@ -274,6 +291,9 @@ fn expected_sha256(app: &App, version: &str) -> Option<String> {
 /// Télécharge, vérifie et installe une version (bloquant : à lancer dans spawn_blocking).
 pub fn install(app: &App, version: &str, mut progress: impl FnMut(Option<f32>, String)) -> Result<()> {
     let v: Version = version.parse().map_err(|_| anyhow!("version invalide : {version}"))?;
+    // Une installation à la fois : la vérification automatique et un admin peuvent viser la même version.
+    static INSTALLING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
     if executable(app, version).is_some() {
         return Ok(());
     }
@@ -355,6 +375,32 @@ pub fn install(app: &App, version: &str, mut progress: impl FnMut(Option<f32>, S
     Ok(())
 }
 
+/// Raison de garder une version installée : une save ne pourrait plus se lancer sans elle.
+pub fn needed(app: &App, version: &str) -> Option<String> {
+    let (saves, pinned) = {
+        let db = app.db();
+        (db.saves.clone(), db.settings.branches.get(&branch_of(version)).and_then(|b| b.pinned.clone()))
+    };
+    if pinned.as_deref() == Some(version) {
+        return Some(format!("la branche {} est épinglée sur cette version", branch_of(version)));
+    }
+    let v: Version = version.parse().ok()?;
+    let others: Vec<Version> = installed_versions(app).into_iter().filter(|o| *o != v && branch_of(&o.to_string()) == branch_of(version)).collect();
+    let users: Vec<String> = saves
+        .into_iter()
+        // Version gardée tant que la suivante est refusée.
+        .filter(|s| s.upgrade_blocked.as_ref().is_some_and(|b| b.from == version) || match s.headless_version.as_deref() {
+            Some(wanted) => wanted == version,
+            None => {
+                branch_of(&s.game_version) == branch_of(version)
+                    && s.game_version.parse::<Version>().is_ok_and(|g| v >= g && !others.iter().any(|o| *o >= g))
+            }
+        })
+        .map(|s| s.name)
+        .collect();
+    (!users.is_empty()).then(|| format!("encore nécessaire pour : {}", users.join(", ")))
+}
+
 pub fn uninstall(app: &App, version: &str) -> Result<()> {
     version.parse::<Version>().map_err(|_| anyhow!("version invalide"))?;
     let dir = version_dir(app, version);
@@ -365,9 +411,132 @@ pub fn uninstall(app: &App, version: &str) -> Result<()> {
     Ok(())
 }
 
+// ------------------------------------------------------------- mises à jour automatiques
+
+/// Intervalle entre deux vérifications de factorio.com.
+const CHECK_EVERY: Duration = Duration::from_secs(3600);
+
+/// Dernière vérification : date et erreur éventuelle.
+pub static LAST_CHECK: std::sync::Mutex<Option<(u64, Option<String>)>> = std::sync::Mutex::new(None);
+
+/// Résultat de la vérification d'une branche installée.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct BranchCheck {
+    pub branch: String,
+    /// pinned, up_to_date, pending (installée, la partie tourne sur une plus ancienne) ou downloaded.
+    pub result: &'static str,
+    pub version: String,
+    /// Version publiée dont l'empreinte manque encore : installée à une prochaine vérification.
+    #[serde(rename = "noHash", skip_serializing_if = "Option::is_none")]
+    pub no_hash: Option<String>,
+}
+
+/// Que faire d'une branche : `newest` est la plus récente installée, `latest` la plus récente
+/// publiée sur son canal, `running` la version de la partie en cours si elle est de cette branche.
+fn plan_branch(branch: &str, pinned: Option<&str>, newest: Version, latest: Version, running: Option<Version>, has_hash: bool) -> BranchCheck {
+    let r = |result, version: String, no_hash| BranchCheck { branch: branch.into(), result, version, no_hash };
+    if let Some(p) = pinned {
+        return r("pinned", p.to_string(), None);
+    }
+    let up = latest > newest;
+    if up && has_hash {
+        return r("downloaded", latest.to_string(), None);
+    }
+    let result = if running.is_some_and(|v| v < newest) { "pending" } else { "up_to_date" };
+    r(result, newest.to_string(), up.then(|| latest.to_string()))
+}
+
+/// Cherche les nouvelles versions des branches installées et lance leur téléchargement en
+/// arrière-plan (bloquant le temps de lire factorio.com). Les branches figées sont ignorées.
+pub fn check_updates(app: &App) -> Result<Vec<BranchCheck>> {
+    let result = plan_updates(app);
+    let err = result.as_ref().err().map(|e| format!("{e:#}"));
+    *LAST_CHECK.lock().unwrap() = Some((crate::state::now(), err));
+    let checks = result?;
+    for c in checks.iter().filter(|c| c.result == "downloaded") {
+        let (job, new) = app.jobs.start_once("install", format!("Installation de Factorio {}", c.version), &c.version);
+        if !new {
+            continue;
+        }
+        app.game.push("manager", format!("Nouvelle version du jeu : téléchargement de Factorio {}", c.version));
+        app.audit(None, "headless.install", &c.version, serde_json::json!({ "auto": true }));
+        let (app, version) = (app.clone(), c.version.clone());
+        tokio::task::spawn_blocking(move || {
+            let r = install(&app, &version, |p, m| app.jobs.progress(job, p, m));
+            match &r {
+                Ok(()) => {
+                    app.game.push("manager", format!("Factorio {version} est installé"));
+                    crate::notify::send(&app, "headless", &[("version", &version)]);
+                }
+                Err(e) => app.game.push("error", format!("Installation de Factorio {version} impossible : {e:#}")),
+            }
+            app.jobs.finish(job, &r);
+        });
+    }
+    Ok(checks)
+}
+
+fn plan_updates(app: &App) -> Result<Vec<BranchCheck>> {
+    refresh(app)?;
+    let running: Option<Version> = Some(app.game.state())
+        .filter(|s| s.status != crate::game::Status::Stopped)
+        .and_then(|s| s.version)
+        .and_then(|v| v.parse().ok());
+    let mut out: Vec<BranchCheck> = Vec::new();
+    for newest in installed_versions(app) {
+        let branch = branch_of(&newest.to_string());
+        if out.iter().any(|c| c.branch == branch) {
+            continue;
+        }
+        let pinned = app.db().settings.branches.get(&branch).and_then(|b| b.pinned.clone());
+        let latest: Version = match pinned {
+            Some(_) => newest,
+            None => latest_in_branch(app, &newest.to_string())?.parse().map_err(|_| anyhow!("version publiée illisible"))?,
+        };
+        // Les sommes officielles couvrent toutes les versions depuis la 2.0.7 : si celle d'une
+        // version récente manque, elle vient d'être publiée et on attend.
+        let has_hash = latest < Version(2, 0, 7) || expected_sha256(app, &latest.to_string()).is_some();
+        let running = running.filter(|v| branch_of(&v.to_string()) == branch);
+        out.push(plan_branch(&branch, pinned.as_deref(), newest, latest, running, has_hash));
+    }
+    Ok(out)
+}
+
+/// Vérifie factorio.com au démarrage du manager, puis toutes les heures.
+pub fn spawn_checker(app: App) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(CHECK_EVERY);
+        loop {
+            tick.tick().await;
+            let a = app.clone();
+            match tokio::task::spawn_blocking(move || check_updates(&a)).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => tracing::warn!("vérification des versions du jeu : {e:#}"),
+                Err(e) => tracing::warn!("vérification des versions du jeu : {e}"),
+            }
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plans_branch_updates() {
+        let v = |c| Version(2, 1, c);
+        let plan = |pinned, newest, latest, running: Option<Version>, hash| {
+            let c = plan_branch("2.1", pinned, newest, latest, running, hash);
+            (c.result, c.version, c.no_hash)
+        };
+        assert_eq!(plan(None, v(25), v(28), Some(v(25)), true), ("downloaded", "2.1.28".into(), None));
+        assert_eq!(plan(None, v(28), v(28), Some(v(25)), true), ("pending", "2.1.28".into(), None));
+        assert_eq!(plan(None, v(28), v(28), Some(v(28)), true), ("up_to_date", "2.1.28".into(), None));
+        // Expérimentale installée à la main, plus récente que la stable : on ne redescend pas.
+        assert_eq!(plan(None, v(29), v(28), None, true), ("up_to_date", "2.1.29".into(), None));
+        assert_eq!(plan(None, v(25), v(28), None, false), ("up_to_date", "2.1.25".into(), Some("2.1.28".into())));
+        assert_eq!(plan(Some("2.1.25"), v(25), v(28), None, true), ("pinned", "2.1.25".into(), None));
+    }
 
     #[test]
     fn reads_changelog_dates() {

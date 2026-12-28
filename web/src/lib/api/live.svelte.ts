@@ -13,21 +13,24 @@ import { session } from '#lib/mock/session.svelte.ts';
 import { server, type CommandResult, type StopOptions } from '#lib/mock/instance.svelte.ts';
 import { jobs } from '#lib/mock/jobs.svelte.ts';
 import { saves } from '#lib/mock/saves.svelte.ts';
-import type { Account, BuiltinMod, InstanceState, Job, JobKind, MetricsPoint, Pack, Role, Save, SaveResolution } from '#lib/mock/types.ts';
+import type { Account, BuiltinMod, InstanceState, Job, JobKind, MetricsPoint, Pack, Role, Save, SaveResolution, ServerEvent, ServerEventKind } from '#lib/mock/types.ts';
 import type { LogLevel } from '#lib/ui/types.ts';
 import type { MigrationLine, SafetyReason, SaveFile, SaveSchedule } from '#lib/mock/saves.ts';
 import * as core from '#lib/mock/core.ts';
 import { SERVER } from '#lib/mock/core.ts';
-import { CATALOG, CHANGELOGS, type ChangelogEntry, PORTAL_ONLY_MODS, PORTAL_STATUS_CHANGES, portalHooks } from '#lib/mock/modpacks-majs.ts';
+import { CATALOG, CHANGELOGS, type ChangelogEntry, PORTAL_ONLY_MODS, PORTAL_STATUS_CHANGES, diffMods, portalHooks, portalSha1, type RevisionRecord } from '#lib/mock/modpacks-majs.ts';
+import type { CheckPlan, TestStatus } from '#lib/mock/modcheck.ts';
 import { EXTRA_MOD_FILES } from '#lib/mock/mods-joueurs.ts';
 import { OLDER_AUDIT } from '#lib/mock/console-taches-journal.ts';
 import { packs as packStore } from '../../routes/(app)/modpacks/packs.svelte.ts';
 import type { ModFile, PackMod, UpdateProposal } from '#lib/mock/types.ts';
 import { PORTAL_MODS, refreshGameReleases, type PortalMod } from '#lib/mock/new-game.ts';
-import { RELEASES, builtinsOf, compareVersions, type ReleaseInfo } from '#lib/mock/partie-headless-copies.ts';
-import { headless } from '../../routes/(app)/headless/headless.svelte.ts';
+import { RELEASES, builtinsOf, compareVersions, type ReleaseInfo, type SwitchPolicy } from '#lib/mock/partie-headless-copies.ts';
+import { headless, type CheckResult } from '../../routes/(app)/headless/headless.svelte.ts';
 import type { AuditAction, AuditEntry, BranchState, HeadlessInstall } from '#lib/mock/types.ts';
 import { audit } from '#lib/mock/audit.svelte.ts';
+import { worldMap, type MapStatus } from '#lib/mock/map.svelte.ts';
+import { suivi, type AlertSettings, type BenchStatus, type BlockedUpgrade, type RemoteSave, type RemoteSettings, type RemoteState, type ServerAlert } from '#lib/mock/suivi.svelte.ts';
 import { toast } from '#lib/ui/toasts.svelte.ts';
 import { t } from '#lib/i18n/index.ts';
 import { repository, type RepoFile } from '../../routes/(app)/mods/repository.svelte.ts';
@@ -83,6 +86,7 @@ interface ApiSaveMod {
 	message?: string;
 	enabled: boolean;
 	added: boolean;
+	pinned?: boolean;
 }
 interface ApiSave {
 	id: string;
@@ -97,6 +101,7 @@ interface ApiSave {
 	active: boolean;
 	mods: ApiSaveMod[];
 	schedule?: ApiSchedule;
+	upgrade_blocked?: BlockedUpgrade;
 }
 interface ApiSchedule {
 	enabled: boolean;
@@ -122,6 +127,8 @@ interface ApiStatus {
 		version: string | null;
 		started_at: number | null;
 		players: string[];
+		/** UPS mesurés par la sonde du jeu (0 : en pause) ; null sans mesure. */
+		ups: number | null;
 		last_exit: string | null;
 	};
 	process: { cpu_seconds: number; rss: number } | null;
@@ -129,6 +136,9 @@ interface ApiStatus {
 	disk: { total: number; free: number } | null;
 	/** Début de session (s epoch) de chaque joueur connecté. */
 	joined_at?: Record<string, number>;
+	/** Secondes laissées à la partie pour sauvegarder quand Docker arrête le conteneur. */
+	stop_grace?: number;
+	alerts?: ServerAlert[];
 }
 interface ApiJob {
 	id: number;
@@ -193,6 +203,19 @@ function toSave(s: ApiSave): Save {
 	};
 }
 
+/** États précédents des mods d'une save, du plus ancien au plus récent. */
+interface ApiSnapshot {
+	revision: number;
+	at: number;
+	by: string | null;
+	mods: { name: string; version: string; enabled: boolean }[];
+}
+const histories = new Map<string, ApiSnapshot[]>();
+
+function toPackMod(m: { name: string; version: string; enabled: boolean }, pinned: boolean): PackMod {
+	return { name: m.name, version: m.version, sha1: repoSha.get(`${m.name}@${m.version}`) ?? null, enabled: m.enabled, pinned };
+}
+
 function toPack(s: ApiSave): Pack {
 	const at = s.uploaded_at * 1000;
 	return {
@@ -201,15 +224,12 @@ function toPack(s: ApiSave): Pack {
 		description: '',
 		kind: 'frozen',
 		branch: s.branch,
-		revision: 1,
+		revision: (histories.get(s.id)?.at(-1)?.revision ?? 0) + 1,
 		createdAt: at,
 		updatedAt: at,
 		mods: s.mods
 			.filter((m) => m.status !== 'builtin')
-			.map((m) => {
-				const version = m.replacement ?? m.version;
-				return { name: m.name, version, sha1: repoSha.get(`${m.name}@${version}`) ?? null, enabled: m.enabled, pinned: true };
-			})
+			.map((m) => toPackMod({ name: m.name, version: m.replacement ?? m.version, enabled: m.enabled }, !!m.pinned))
 	};
 }
 
@@ -286,7 +306,12 @@ const JOB_KINDS: Record<string, JobKind> = {
 	resolve: 'download_mods',
 	install: 'install_headless',
 	create: 'new_game',
-	inspect: 'analyze_save'
+	inspect: 'analyze_save',
+	modtest: 'test_mods',
+	upgrade: 'upgrade_test',
+	bench: 'bench',
+	map: 'map',
+	remote: 'remote_copy'
 };
 
 function toJob(j: ApiJob): Job {
@@ -333,7 +358,7 @@ async function refreshStatus(): Promise<void> {
 		const prev = known.get(u);
 		const at = st.joined_at?.[u];
 		const joinedAt = at ? at * 1000 : (prev?.joinedAt ?? Date.now());
-		return prev ? { ...prev, joinedAt } : { username: u, joinedAt, admin: false };
+		return { ...prev, username: u, joinedAt, admin: players.isAdmin(u) };
 	});
 	const now = Date.now();
 	let cpuGame = 0;
@@ -350,13 +375,16 @@ async function refreshStatus(): Promise<void> {
 		cpu: Math.max(0, Math.min(100, cpuGame)),
 		cpuGame: Math.max(0, Math.min(100, cpuGame)),
 		ram: st.process?.rss ?? 0,
-		ups: null,
+		ups: g.ups ?? null,
 		players: g.players.length,
 		diskFreeData: st.disk?.free ?? 0,
 		diskFreeBackups: st.disk?.free ?? 0
 	});
 	if (server.metrics.length > 120) server.metrics.splice(0, server.metrics.length - 120);
-	server.upsAvailable = false;
+	// Les premières mesures arrivent quelques secondes après le lancement.
+	server.upsAvailable = g.ups != null || g.status !== 'running' || now - (server.startedAt ?? 0) < 60_000;
+	suivi.alerts = st.alerts ?? [];
+	if (st.stop_grace !== undefined) SERVER.hostStopGraceS = st.stop_grace;
 	SERVER.host.cpuCores = st.host.cores;
 	SERVER.host.ramTotal = st.host.mem_total;
 	if (st.host.arch) SERVER.arch = st.host.arch === 'aarch64' ? 'arm64' : 'x64';
@@ -424,6 +452,7 @@ export function resolving(saveId: string): boolean {
 async function refreshSaves(): Promise<void> {
 	const { saves: list } = await api<{ saves: ApiSave[] }>('/saves');
 	apiSaves = list;
+	suivi.blocked = Object.fromEntries(list.flatMap((s) => (s.upgrade_blocked ? [[s.id, s.upgrade_blocked]] : [])));
 	const downloading = (id: string) => resolving(id);
 	saves.list = list.map(toSave);
 	saves.packs = list.map(toPack);
@@ -446,6 +475,86 @@ async function refreshSaves(): Promise<void> {
 	saves.settingsMeta = metas;
 }
 
+interface ApiEvent {
+	id: number;
+	at: number;
+	kind: string;
+	params: Record<string, string | null>;
+}
+
+/** « big-biter » -> « Big biter » : les noms internes du jeu restent lisibles. */
+function readable(name: string): string {
+	const s = name.replaceAll('-', ' ');
+	return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+function toEvent(e: ApiEvent): ServerEvent | null {
+	const p = e.params;
+	const make = (kind: ServerEventKind, key: string, params: Record<string, string> = {}): ServerEvent => ({
+		id: e.id,
+		at: e.at * 1000,
+		kind,
+		message: { key: `common.events.${key}`, params }
+	});
+	const player = p.player ?? '?';
+	switch (e.kind) {
+		case 'start':
+			return make('start', 'serverStarted', { save: p.save ?? '' });
+		case 'stop':
+			return make('stop', 'serverStopped');
+		case 'crash':
+			return make('crash', 'crashed', { detail: p.detail ?? '' });
+		case 'join':
+			return make('join', 'playerJoined', { player });
+		case 'leave':
+			return make('leave', 'playerLeft', { player });
+		case 'autosave':
+			return make('autosave', 'autosave');
+		case 'backup_ok':
+			return make('backup', 'scheduledSaved');
+		case 'backup_failed':
+			return make('backup_failed', 'scheduledFailed', { detail: p.detail ?? '' });
+		case 'headless':
+			return make('headless', 'headlessInstalled', { version: p.version ?? '' });
+		case 'migration_done':
+			return make('migration', 'migrated', { save: p.save ?? '', version: p.version ?? '' });
+		case 'death':
+			return p.cause ? make('death', 'diedOf', { player, cause: readable(p.cause) }) : make('death', 'died', { player });
+		case 'research':
+			return make('research', 'researchDone', { technology: readable(p.technology ?? '') });
+		case 'research_started':
+			return make('research_started', 'researchStarted', { technology: readable(p.technology ?? '') });
+		case 'rocket':
+			return make('rocket', 'rocketLaunched');
+		case 'achievement': {
+			const achievement = readable(p.achievement ?? '');
+			return p.player ? make('achievement', 'achievementBy', { player, achievement }) : make('achievement', 'achievement', { achievement });
+		}
+		case 'kicked':
+			return p.reason ? make('kicked', 'kickedFor', { player, why: p.reason }) : make('kicked', 'kicked', { player });
+		case 'banned':
+			return p.reason ? make('banned', 'bannedFor', { player, why: p.reason }) : make('banned', 'banned', { player });
+		case 'ups_low':
+			return make('ups_low', 'upsLow', { save: p.save ?? '', ups: p.ups ?? '' });
+		case 'disk_low':
+			return make('disk_low', 'diskLow', { free: p.free ?? '' });
+		case 'upgrade_blocked':
+			return make('upgrade_blocked', 'upgradeBlocked', { save: p.save ?? '', version: p.version ?? '', from: p.from ?? '' });
+		case 'remote_failed':
+			return make('remote_failed', 'remoteFailed', { save: p.save ?? '', detail: p.detail ?? '' });
+		case 'unbanned':
+			return make('unbanned', 'unbanned', { player });
+		default:
+			return null;
+	}
+}
+
+async function refreshEvents(): Promise<void> {
+	const { events } = await api<{ events: ApiEvent[] }>('/events');
+	if (events[0]?.id === server.events[0]?.id && events.length === server.events.length) return;
+	server.events = events.map(toEvent).filter((e) => e !== null);
+}
+
 async function loadLogs(): Promise<void> {
 	const { lines } = await api<{ lines: ApiLog[] }>('/logs');
 	server.logs = lines.map((l) => ({ id: l.seq, at: l.at * 1000, level: LOG_LEVELS[l.kind], text: l.text }));
@@ -465,6 +574,7 @@ function startPolling(): void {
 	safe(refreshStatus)();
 	safe(refreshJobs)().then(safe(refreshSaves));
 	safe(loadLogs)();
+	safe(refreshEvents)();
 	safe(refreshHeadless)();
 	safe(() => api<ApiSettings>('/settings').then(applyServerConfig))();
 	safe(refreshAudit)();
@@ -475,10 +585,13 @@ function startPolling(): void {
 	timers = [
 		setInterval(safe(refreshStatus), 2000),
 		setInterval(safe(refreshJobs), 2000),
+		setInterval(safe(refreshEvents), 3000),
 		setInterval(safe(refreshSaves), 4000),
 		setInterval(safe(refreshAudit), 10000),
 		setInterval(safe(refreshPlayers), 5000),
-		setInterval(safe(refreshRepo), 15000)
+		setInterval(safe(refreshRepo), 15000),
+		// Les nouvelles versions du jeu arrivent sans action de l'admin.
+		setInterval(safe(refreshHeadless), 30000)
 	];
 }
 
@@ -890,11 +1003,15 @@ async function refreshHeadless(): Promise<void> {
 	const {
 		installed,
 		branches: prefs = {},
-		switch_when_empty: whenEmpty = []
+		switch_when_empty: whenEmpty = [],
+		policy,
+		checked_at: checkedAt
 	} = await api<{
 		installed: ApiInstalled[];
 		branches?: Record<string, { pinned: string | null; experimental: boolean }>;
 		switch_when_empty?: string[];
+		policy?: SwitchPolicy;
+		checked_at?: number | null;
 	}>('/headless');
 	branchPrefs = prefs;
 	const installs: HeadlessInstall[] = installed.map((i, n) => ({
@@ -933,7 +1050,8 @@ async function refreshHeadless(): Promise<void> {
 	headless.installs = installs;
 	headless.branches = branches;
 	headless.scheduled = whenEmpty;
-	headless.checkedAt = Date.now();
+	if (policy) headless.policy = policy;
+	if (checkedAt) headless.checkedAt = checkedAt * 1000;
 }
 
 async function waitJob(kind: string): Promise<boolean> {
@@ -966,6 +1084,19 @@ function wireHeadless(): void {
 			.catch(report);
 		headless.installs = headless.installs.filter((x) => x.id !== id);
 		return true;
+	};
+	headless.removeMany = async (versions: string[]) => {
+		let n = 0;
+		for (const v of versions) {
+			try {
+				await api(`/headless/${encodeURIComponent(v)}`, { method: 'DELETE' });
+				n++;
+			} catch (e) {
+				report(e);
+			}
+		}
+		await refreshHeadless();
+		return n;
 	};
 	const putBranch = (branch: string, body: Record<string, unknown>) =>
 		api(`/headless/branches/${encodeURIComponent(branch)}`, { method: 'PUT', json: body }).then(refreshHeadless);
@@ -1000,12 +1131,12 @@ function wireHeadless(): void {
 	};
 	headless.scheduleWhenEmpty = async (branch: string) => {
 		try {
-			const { result } = await api<{ result: 'done' | 'scheduled' }>(`/headless/branches/${encodeURIComponent(branch)}/switch`, {
+			const { result } = await api<{ result: 'done' | 'scheduled' | 'testing' }>(`/headless/branches/${encodeURIComponent(branch)}/switch`, {
 				method: 'POST',
 				json: { when_empty: true }
 			});
 			await refreshHeadless();
-			return result;
+			return result === 'scheduled' ? result : ('done' as const);
 		} catch (e) {
 			report(e);
 			return 'scheduled' as const;
@@ -1018,13 +1149,27 @@ function wireHeadless(): void {
 	headless.check = async () => {
 		headless.checking = true;
 		try {
+			const { branches } = await api<{ branches: CheckResult[] }>('/headless/check', { method: 'POST' });
 			await loadCatalog();
+			await refreshJobs();
 			await refreshHeadless();
+			if (branches.some((b) => b.result === 'downloaded')) void waitJob('install').then(refreshHeadless).catch(report);
+			return branches;
 		} catch (e) {
 			report(e);
+			return null;
+		} finally {
+			headless.checking = false;
 		}
-		headless.checking = false;
-		return headless.sortedBranches.map((b) => ({ branch: b.branch, result: 'up_to_date' as const, version: headless.current(b.branch)?.version }));
+	};
+	headless.setPolicy = async (policy) => {
+		try {
+			await api('/headless/policy', { method: 'PUT', json: { policy } });
+			headless.policy = policy;
+			return true;
+		} catch (e) {
+			return report(e);
+		}
 	};
 }
 
@@ -1075,6 +1220,7 @@ interface ApiSettings {
 		auto_restart_window_min: number;
 	};
 	schedule_defaults: { enabled_for_new_saves: boolean; every_h: number; keep: number };
+	alerts: AlertSettings;
 }
 
 function toDiscord(st: ApiSettings, base: DiscordSettings): DiscordSettings {
@@ -1177,7 +1323,6 @@ function applyServerConfig(st: ApiSettings): void {
 		autosaveSlots: g.autosave_slots,
 		autoPause: g.auto_pause,
 		stopTimeoutS: st.shutdown.stop_timeout_s,
-		hostStopGraceS: st.shutdown.stop_timeout_s + 30,
 		credentials: {
 			portal: { configured: st.factorio_token_set, username: st.factorio_username, mode: 'token' },
 			factorio: { configured: st.factorio_token_set, username: st.factorio_username, mode: 'token' }
@@ -1240,6 +1385,42 @@ async function putGameFields(patch: Partial<ApiGame>): Promise<ApiSettings> {
 }
 
 function wireSettings(): void {
+	suivi.decideUpgrade = async (id, action) => {
+		await api(`/saves/${id}/upgrade`, { method: 'POST', json: { action } });
+		await Promise.all([refreshJobs(), refreshSaves()]);
+	};
+	suivi.loadThresholds = async () => (await api<ApiSettings>('/settings')).alerts;
+	suivi.saveThresholds = async (alerts) => (await api<ApiSettings>('/settings', { method: 'PUT', json: { alerts } })).alerts;
+	suivi.startBench = async (id) => {
+		await api(`/saves/${id}/bench`, { method: 'POST' });
+	};
+	worldMap.status = (id) => api<MapStatus>(`/saves/${id}/map`);
+	worldMap.draw = async (id, auto) => {
+		await api(`/saves/${id}/map`, { method: 'POST', json: { auto } });
+	};
+	worldMap.setBackground = async (id, background) => {
+		await api(`/saves/${id}/map`, { method: 'PUT', json: { background } });
+	};
+	worldMap.iconUrl = (id, map, key) => (map.icons[key] ? `/api/saves/${id}/map/icons/${map.icons[key]}.png` : null);
+	worldMap.tileUrl = (id, s, level, tile) => `/api/saves/${id}/map/${s.id}/${level}/${tile}.png?v=${s.levels[level]?.[tile] ?? ''}`;
+	suivi.benchStatus = (id) => api<BenchStatus>(`/saves/${id}/bench`);
+	type ApiRemote = RemoteSettings & { s3: { secret_set?: boolean }; public_key: string | null; running: boolean; saves: RemoteSave[] };
+	const toRemote = ({ public_key, running, saves, s3: { secret_set, ...s3 }, ...rest }: ApiRemote): RemoteState => ({
+		settings: { ...rest, s3 },
+		secretSet: !!secret_set,
+		publicKey: public_key,
+		running,
+		saves
+	});
+	suivi.loadRemote = async () => toRemote(await api<ApiRemote>('/remote'));
+	suivi.saveRemote = async (json) => toRemote(await api<ApiRemote>('/remote', { method: 'PUT', json }));
+	suivi.testRemote = async (json) => {
+		await api('/remote/test', { method: 'POST', json });
+	};
+	suivi.remoteKey = async () => (await api<{ public_key: string }>('/remote/key', { method: 'POST' })).public_key;
+	suivi.runRemote = async () => {
+		await api('/remote/run', { method: 'POST' });
+	};
 	const mockLoad = settingsApi.load.bind(settingsApi);
 	settingsApi.load = async () => applySettings(await api<ApiSettings>('/settings'), await mockLoad());
 	settingsApi.putGame = async (game: UiGame) => {
@@ -1431,7 +1612,7 @@ interface ApiListed {
 	reason?: string;
 }
 interface ApiPlayers {
-	known: { username: string; first_seen: number; last_seen: number; sessions: number; playtime: number; online: boolean }[];
+	known: { username: string; first_seen: number; last_seen: number; sessions: number; playtime: number; online: boolean; deaths: number; causes: Record<string, number>; recent: { start: number; end: number; save: string }[] }[];
 	lists: { admins: ApiListed[]; bans: ApiListed[]; whitelist: ApiListed[]; whitelist_enabled: boolean };
 }
 
@@ -1451,9 +1632,12 @@ async function refreshPlayers(): Promise<void> {
 		firstSeen: k.first_seen * 1000,
 		lastSeen: k.last_seen * 1000,
 		playTimeS: k.playtime,
-		sessions: k.sessions
+		sessions: k.sessions,
+		deaths: k.deaths,
+		causes: k.causes
 	}));
-	players.sessions = [];
+	let id = 0;
+	players.sessions = p.known.flatMap((k) => k.recent.map((s) => ({ id: id++, saveId: s.save, username: k.username, joinedAt: s.start * 1000, leftAt: s.end * 1000 })));
 	applyLists(p.lists);
 }
 
@@ -1604,7 +1788,8 @@ function wantedOf(saveId: string): { name: string; version: string; enabled: boo
 	return (s?.mods ?? []).map((m) => ({ name: m.name, version: m.replacement ?? m.version, enabled: m.enabled }));
 }
 
-export async function putSaveMods(saveId: string, mods: { name: string; version: string; enabled: boolean }[]): Promise<boolean> {
+/** `pinned` absent : l'épinglage enregistré ne change pas. */
+export async function putSaveMods(saveId: string, mods: { name: string; version: string; enabled: boolean; pinned?: boolean }[]): Promise<boolean> {
 	try {
 		await api(`/saves/${saveId}/mods`, { method: 'PUT', json: mods });
 		await refreshSaves();
@@ -1617,7 +1802,7 @@ export async function putSaveMods(saveId: string, mods: { name: string; version:
 /** Active ou désactive les DLC d'une save (entrées intégrées de sa liste de mods). */
 /** Historique des ressources échantillonné par le manager (une mesure par minute, 7 jours). */
 export async function fetchMetrics(range: 'day' | 'week'): Promise<MetricsPoint[]> {
-	const r = await api<{ samples: { at: number; cpu: number; cpu_game: number; ram: number; players: number; disk_free: number }[] }>(
+	const r = await api<{ samples: { at: number; cpu: number; cpu_game: number; ram: number; players: number; ups?: number | null; disk_free: number }[] }>(
 		`/metrics?range=${range}`
 	);
 	return r.samples.map((s) => ({
@@ -1625,7 +1810,7 @@ export async function fetchMetrics(range: 'day' | 'week'): Promise<MetricsPoint[
 		cpu: s.cpu,
 		cpuGame: s.cpu_game,
 		ram: s.ram,
-		ups: null,
+		ups: s.ups ?? null,
 		players: s.players,
 		diskFreeData: s.disk_free,
 		diskFreeBackups: s.disk_free
@@ -1647,7 +1832,7 @@ export async function setSaveDlc(saveId: string, dlc: Record<BuiltinMod, boolean
 function wireRepository(): void {
 	repository.refs = (file: RepoFile) => {
 		const refs = repoRefs.get(file.sha1)?.refs ?? [];
-		const packs = refs.map((r) => ({ id: packId(r.save_id), name: r.save_name, enabled: true, pinned: true, revision: 1 }));
+		const packs = refs.map((r) => ({ id: packId(r.save_id), name: r.save_name, enabled: true, pinned: packStore.isPinned(packId(r.save_id), file.name), revision: packStore.get(packId(r.save_id))?.revision ?? 1 }));
 		return { packs, revisions: [], lastRuns: [], backups: 0, total: packs.length };
 	};
 	repository.distributedNow = (file: RepoFile) => !!repoRefs.get(file.sha1)?.distributed;
@@ -1893,11 +2078,75 @@ function wirePacks(): void {
 		// Tous les mods intégrés de la save (base, core, recycler, DLC), pas seulement les DLC affichés.
 		const builtinNames = new Set((apiSaves.find((x) => x.id === saveId)?.mods ?? []).filter((m) => m.status === 'builtin' || m.name === 'base').map((m) => m.name));
 		const builtins = wantedOf(saveId).filter((m) => builtinNames.has(m.name));
-		const mods = [...builtins, ...after.map((m) => ({ name: m.name, version: m.version, enabled: m.enabled }))];
+		const known = new Set(apiSaves.find((x) => x.id === saveId)?.mods.map((m) => m.name));
+		const mods = [...builtins, ...after.map((m) => ({ name: m.name, version: m.version, enabled: m.enabled, ...(known.has(m.name) ? {} : { pinned: m.pinned }) }))];
 		if (!(await putSaveMods(saveId, mods))) throw new Error('apply.failed');
 		packStore.discardDraft(id);
+		await packStore.loadHistory(id);
 		await refreshRepo();
 		return packStore.get(id)?.revision ?? 1;
+	};
+	packStore.check = (id, mods, options = {}) =>
+		api<CheckPlan>(`/saves/${id.replace(/^save-/, '')}/modcheck/plan`, {
+			method: 'POST',
+			json: { mods, add: options.add, optional: options.optional ?? [], fix: options.fix ?? false }
+		});
+	packStore.testRequest = async (id, mods, search, version) => {
+		const { key } = await api<{ key: string }>(`/saves/${id.replace(/^save-/, '')}/modcheck/test`, { method: 'POST', json: { mods, search, version } });
+		return key;
+	};
+	packStore.testStatus = (key) => api<TestStatus>(`/modtest/${key}`);
+	packStore.testCancel = async (key) => {
+		await api(`/modtest/${key}/cancel`, { method: 'POST' }).catch(report);
+	};
+	packStore.forgetConflict = async (a, b) => {
+		await api('/modcheck/forget', { method: 'POST', json: { a, b } }).catch(report);
+		packStore.checkTick++;
+	};
+	const pinLocally = packStore.setPinned.bind(packStore);
+	packStore.setPinned = async (id, name, pinned) => {
+		const saved = !!packStore.get(id)?.mods.some((m) => m.name === name);
+		await pinLocally(id, name, pinned);
+		// Mod seulement présent dans le brouillon : l'épinglage part avec « Appliquer ».
+		if (!saved) return true;
+		try {
+			await api(`/saves/${id.replace(/^save-/, '')}/modcheck/pin/${encodeURIComponent(name)}`, { method: 'POST', json: { pinned } });
+			await refreshSaves();
+			return true;
+		} catch (e) {
+			await pinLocally(id, name, !pinned);
+			return report(e);
+		}
+	};
+	packStore.loadHistory = async (id) => {
+		const saveId = id.replace(/^save-/, '');
+		const { history } = await api<{ history: ApiSnapshot[] }>(`/saves/${saveId}/modcheck/history`);
+		histories.set(saveId, history);
+		const pack = packStore.get(id);
+		if (!pack) return;
+		const state = (i: number): PackMod[] =>
+			i >= history.length
+				? pack.mods
+				: history[i].mods.map((m) => ({ ...toPackMod(m, packStore.isPinned(id, m.name)), sha1: repoSha.get(`${m.name}@${m.version}`) ?? portalSha1(m.name, m.version) }));
+		const records: RevisionRecord[] = history.map((h, i) => ({
+			packId: id,
+			revision: h.revision + 1,
+			at: h.at * 1000,
+			account: h.by ?? '—',
+			comment: '',
+			changes: diffMods(state(i), state(i + 1))
+		}));
+		// Le plus ancien état gardé : on sait le restaurer, pas ce qui l'a créé.
+		if (history.length) records.push({ packId: id, revision: history[0].revision, at: 0, account: '—', comment: '', changes: [] });
+		packStore.revisions = [...packStore.revisions.filter((r) => r.packId !== id), ...records];
+		pack.revision = (history.at(-1)?.revision ?? 0) + 1;
+	};
+	packStore.publishedRevision = (id) => {
+		const pack = packStore.get(id);
+		if (!pack || !packStore.isLive(id) || !server.distributed) return null;
+		// La partie en cours utilise les mods d'avant le premier changement fait depuis son démarrage.
+		const changed = histories.get(id.replace(/^save-/, ''))?.find((h) => h.at * 1000 > (server.startedAt ?? 0));
+		return changed?.revision ?? pack.revision;
 	};
 	packStore.checkNow = async () => {
 		try {
@@ -1947,6 +2196,7 @@ export async function initLive(): Promise<void> {
 	portalHooks.track = () => void liveData.tick;
 	portalHooks.search = portalSearch;
 	portalHooks.versions = portalVersions;
+	portalHooks.real = true;
 	// Le serveur tient le journal : les entrées simulées des écrans sont ignorées.
 	audit.items = [];
 	audit.record = (action) => ({ id: 0, at: Date.now(), account: session.account?.username ?? null, ip: '', action });

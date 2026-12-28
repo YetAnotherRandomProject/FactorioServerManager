@@ -103,6 +103,11 @@ impl Jobs {
         });
     }
 
+    /// Retire une tâche de la liste (travail de fond réussi : rien à montrer).
+    pub fn forget(&self, id: u64) {
+        self.list.lock().unwrap().retain(|j| j.id != id);
+    }
+
     pub fn list(&self) -> Vec<Job> {
         let mut v = self.list.lock().unwrap().clone();
         v.reverse();

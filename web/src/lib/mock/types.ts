@@ -275,6 +275,9 @@ export interface KnownPlayer {
 	lastSeen: number;
 	playTimeS: number;
 	sessions: number;
+	deaths?: number;
+	/** Morts par responsable (nom interne, « ? » si inconnu). */
+	causes?: Record<string, number>;
 }
 
 export interface PlayerSession {
@@ -309,6 +312,11 @@ export type JobKind =
 	| 'migrate'
 	| 'new_game'
 	| 'apply_changes'
+	| 'test_mods'
+	| 'upgrade_test'
+	| 'bench'
+	| 'map'
+	| 'remote_copy'
 	| 'update_check'
 	| 'nightly';
 
@@ -417,7 +425,7 @@ export interface MetricsPoint {
 	cpuGame: number;
 	/** RAM du processus factorio, octets. */
 	ram: number;
-	/** UPS estimés (null = en pause / indisponible). */
+	/** UPS mesurés dans le jeu (0 = en pause, null = pas de mesure). */
 	ups: number | null;
 	players: number;
 	diskFreeData: number;
@@ -443,7 +451,20 @@ export type ServerEventKind =
 	| 'headless'
 	| 'mod_vanished'
 	| 'activate'
-	| 'autosave';
+	| 'autosave'
+	| 'death'
+	| 'research'
+	| 'research_started'
+	| 'rocket'
+	| 'achievement'
+	| 'kicked'
+	| 'banned'
+	| 'unbanned'
+	| 'ups_low'
+	| 'disk_low'
+	| 'upgrade_blocked'
+	| 'remote_failed'
+	| 'migration';
 
 export interface ServerEvent {
 	id: number;

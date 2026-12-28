@@ -1,6 +1,7 @@
 <!-- Headless : bascule d'une branche sur sa version en attente (maintenant ou dès que le serveur est vide). -->
 <script lang="ts">
 	import { ArrowRightLeft, Clock, Zap } from '@lucide/svelte';
+	import { mode } from '#lib/api/mode.ts';
 	import { t } from '#lib/i18n/index.ts';
 	import { defaultStopMessage, server } from '#lib/mock/instance.svelte.ts';
 	import { savesOfBranch } from '#lib/mock/partie-headless-copies.ts';
@@ -62,16 +63,20 @@
 		if (!branch || !to) return;
 		const b = branch;
 		const version = to.version;
+		/** Serveur réel : la partie n'est arrêtée qu'une fois ses mods testés. */
+		const testing = mode.live && running;
 		open = false;
 		if (when === 'empty') {
 			const r = await headless.scheduleWhenEmpty(b);
 			if (r === 'scheduled') toast.info(t('partie-headless-copies.headless.switchDialog.scheduled', { version }));
+			else if (testing) toast.info(t('suivi.upgrade.testing', { version }));
 			else toast.success(t('partie-headless-copies.headless.switchDialog.done', { version }));
 			return;
 		}
-		if (running) toast.info(t('partie-headless-copies.headless.switchDialog.stopping', { seconds: delayS }));
+		if (running && !testing) toast.info(t('partie-headless-copies.headless.switchDialog.stopping', { seconds: delayS }));
 		const ok = await headless.switchNow(b, { delayS: running ? delayS : 0, message: running && notify ? message : undefined });
-		if (ok) toast.success(t('partie-headless-copies.headless.switchDialog.done', { version }));
+		if (ok && testing) toast.info(t('suivi.upgrade.testing', { version }));
+		else if (ok) toast.success(t('partie-headless-copies.headless.switchDialog.done', { version }));
 		else toast.error(t('common.errors.instance.busy'));
 	}
 </script>
@@ -80,6 +85,7 @@
 	<div class="stack">
 		<KeyValue {items} labelWidth="40%" />
 		<Alert kind="info" compact>{t('partie-headless-copies.headless.switchDialog.savesHint')}</Alert>
+		<p class="muted">{t('suivi.upgrade.dialog')}</p>
 		{#if onBranch && server.busyJob}
 			<Alert kind="warn" compact>
 				{t('partie-headless-copies.headless.switchDialog.busy', { job: t(`common.jobKind.${server.busyJob.kind}`) })}

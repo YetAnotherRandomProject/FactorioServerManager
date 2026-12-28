@@ -1,4 +1,4 @@
-<!-- Tableau de bord : graphiques CPU, RAM, UPS (estimation) et disque, en direct ou sur 24 h / 7 jours. -->
+<!-- Tableau de bord : graphiques CPU, RAM, UPS et disque, en direct ou sur 24 h / 7 jours. -->
 <script lang="ts">
 	import { Activity } from '@lucide/svelte';
 	import { formatBytes, formatNumber, formatPercent, t } from '#lib/i18n/index.ts';

@@ -1,13 +1,12 @@
 <!--
-	Boîte d'aperçu d'un changement de mods (PLAN.md §3.4, §6.2) : changements, changelogs et
-	mods importants, dépendances évaluées pour chaque save touchée (avec ses DLC), mods retirés
-	(perte d'entités, analyse --dump-data facultative), licences, téléchargements, avertissements.
+	Résumé d'un changement de mods avant de l'appliquer (PLAN.md §3.4, §6.2) : changements,
+	nouveaux problèmes avec leurs solutions, mods retirés (perte d'entités), licences à confirmer.
+	Changelogs, avertissements et téléchargements sont repliés sous « Détails ».
 	Application : tâche, sauvegarde de la partie en cours, nouvelle révision, redémarrage proposé.
 -->
 <script lang="ts">
 	import {
 		ArrowDownToLine,
-		Boxes,
 		CircleAlert,
 		Eye,
 		FileText,
@@ -22,11 +21,13 @@
 		Wrench
 	} from '@lucide/svelte';
 	import { untrack } from 'svelte';
+	import { fetchChangelog } from '#lib/api/live.svelte.ts';
 	import { mode } from '#lib/api/mode.ts';
 	import { formatBytes, t } from '#lib/i18n/index.ts';
 	import { server } from '#lib/mock/instance.svelte.ts';
 	import { jobs } from '#lib/mock/jobs.svelte.ts';
-	import { removedPrototypes, type ChangesPreview, type DepIssue, type PreviewWarningKind } from '#lib/mock/modpacks-majs.ts';
+	import { removedPrototypes, type ChangelogEntry, type ChangesPreview, type PreviewChangelog, type PreviewWarningKind } from '#lib/mock/modpacks-majs.ts';
+	import { blocks, listKey, type CheckIssue } from '#lib/mock/modcheck.ts';
 	import { sleep } from '#lib/mock/util.ts';
 	import type { Pack } from '#lib/mock/types.ts';
 	import { Alert, Badge, Button, Checkbox, Diff, Modal, ProgressBar, Segmented, Spinner, TextInput, Textarea, toast } from '#lib/ui/index.ts';
@@ -34,6 +35,7 @@
 	import Changelog from '../Changelog.svelte';
 	import { toDiffItem, tm } from '../labels.ts';
 	import { StaleError, packs, type RestartChoice } from '../packs.svelte.ts';
+	import IssueList from './IssueList.svelte';
 
 	interface Props {
 		open?: boolean;
@@ -41,12 +43,17 @@
 		/** Restauration d'une révision (le brouillon contient l'instantané). */
 		restoredFrom?: number | null;
 		onapplied?: (revision: number) => void;
+		/** Retour à la révision précédente, proposé après l'application. */
+		onundo?: (revision: number) => void;
 	}
 
-	let { open = $bindable(false), pack, restoredFrom = null, onapplied }: Props = $props();
+	let { open = $bindable(false), pack, restoredFrom = null, onapplied, onundo }: Props = $props();
 
 	let preview = $state<ChangesPreview | null>(null);
+	let issues = $state<CheckIssue[]>([]);
+	let checkFailed = $state(false);
 	let loading = $state(false);
+	let fixing = $state(false);
 	let applying = $state(false);
 	let acked = $state<Record<string, boolean>>({});
 	let comment = $state('');
@@ -57,11 +64,29 @@
 
 	const live = $derived(packs.isLive(pack.id));
 
+	/** Changelogs du serveur réel, chargés à l'ouverture (null : indisponible). */
+	let logs = $state<Record<string, ChangelogEntry[] | null | undefined>>({});
+	const logKey = (c: PreviewChangelog): string => `${c.name}|${c.from}|${c.to}`;
+
+	function loadLog(c: PreviewChangelog) {
+		const k = logKey(c);
+		if (!mode.live || logs[k] !== undefined) return;
+		// Retour à une version antérieure : on montre ce qui est annulé.
+		const [from, to] = c.downgrade ? [c.to, c.from ?? c.to] : [c.from, c.to];
+		fetchChangelog(c.name, from, to).then(
+			(e) => (logs[k] = e),
+			() => (logs[k] = null)
+		);
+	}
+
 	async function load() {
 		const id = ++loadId;
+		const mods = packs.draftOf(pack.id);
 		loading = true;
-		const result = await packs.preview(pack.id, packs.draftOf(pack.id));
+		const [result, plan] = await Promise.all([packs.preview(pack.id, mods), packs.check(pack.id, mods).catch(() => null)]);
 		if (id !== loadId) return;
+		issues = plan?.issues.filter((i) => i.is_new) ?? [];
+		checkFailed = !plan;
 		acked = Object.fromEntries(result.licences.map((l) => [l.name, acked[l.name] ?? false]));
 		preview = result;
 		loading = false;
@@ -76,9 +101,27 @@
 			restart = server.isRunning && !mode.live ? 'empty' : 'later';
 			dump = { running: false, progress: 0, done: false };
 			applying = false;
-			void load();
 		});
 	});
+
+	/* Recalculé à l'ouverture et à chaque correction faite d'ici. */
+	const draftKey = $derived(open ? listKey(packs.draftOf(pack.id)) + packs.checkTick : null);
+	$effect(() => {
+		if (draftKey !== null) untrack(() => void load());
+	});
+
+	async function fixAll() {
+		fixing = true;
+		try {
+			const { changes } = await packs.check(pack.id, packs.draftOf(pack.id), { fix: true });
+			if (changes.length) packs.applyChanges(pack.id, changes);
+			else toast.warn(tm('problems.fixedNone'));
+		} catch {
+			toast.error(tm('problems.failed'));
+		} finally {
+			fixing = false;
+		}
+	}
 
 	const WARNING_STATUS: Record<PreviewWarningKind, 'warn' | 'info' | 'error'> = {
 		pinned: 'warn',
@@ -94,8 +137,9 @@
 	const importantCount = $derived(preview?.changelogs.filter((c) => c.important).length ?? 0);
 	const unacked = $derived(preview?.licences.filter((l) => !acked[l.name]).length ?? 0);
 	const timeInvalid = $derived(restart === 'at' && !/^([01]\d|2[0-3]):[0-5]\d$/.test(restartAt.trim()));
-	const newErrors = $derived(preview ? preview.saves.reduce((n, s) => n + s.issues.filter((i) => i.error && i.isNew).length, 0) : 0);
-	const blocking = $derived((preview?.blocking ?? 0) + unacked + (timeInvalid ? 1 : 0));
+	// Un retour en arrière reste possible même si l'ancien état avait des problèmes.
+	const blockingIssues = $derived(restoredFrom ? 0 : issues.filter(blocks).length);
+	const blocking = $derived((preview && !preview.changes.length ? 1 : 0) + blockingIssues + unacked + (timeInvalid ? 1 : 0));
 	const downloadTotal = $derived(preview?.downloads.reduce((n, d) => n + d.size, 0) ?? 0);
 	const job = $derived(applying ? jobs.items.find((j) => j.kind === 'apply_changes' && j.target === pack.name && j.status === 'running') : undefined);
 
@@ -105,23 +149,6 @@
 		{ value: 'at' as RestartChoice, label: tm('preview.restart.at') },
 		{ value: 'later' as RestartChoice, label: tm('preview.restart.later') }
 	]);
-
-	function issueStatus(i: DepIssue): Status {
-		if (!i.error) return 'info';
-		return i.isNew ? 'error' : 'warn';
-	}
-
-	function fix(issue: DepIssue) {
-		const target = issue.fix;
-		packs.editDraft(pack.id, (mods) => {
-			if (issue.kind === 'disabled') return mods.map((m) => (m.name === issue.dep ? { ...m, enabled: true } : m));
-			if (!target) return mods;
-			if (mods.some((m) => m.name === target.name)) return mods.map((m) => (m.name === target.name ? { ...m, version: target.version, sha1: target.sha1, enabled: true } : m));
-			return [...mods, { name: target.name, version: target.version, sha1: target.sha1, enabled: true, pinned: false }];
-		});
-		toast.info(issue.kind === 'disabled' ? tm('preview.fixedEnable', { name: issue.dep }) : tm('preview.fixed', { name: target?.name ?? '', version: target?.version ?? '' }));
-		void load();
-	}
 
 	/** Analyse simulée des prototypes supprimés (`--dump-data` avant / après, ~3 s par passage). */
 	async function analyse() {
@@ -136,6 +163,7 @@
 	async function apply() {
 		if (!preview || blocking) return;
 		applying = true;
+		const previous = pack.revision;
 		try {
 			for (const l of preview.licences) {
 				const sha1 = packs.draftOf(pack.id).find((m) => m.name === l.name)?.sha1;
@@ -154,7 +182,11 @@
 				: mode.live
 					? tm('preview.done.nextRestart')
 					: tm(`preview.done.restart.${restart}`, { time: restartAt.trim() });
-			toast.success(restartText, { title: restoredFrom ? tm('preview.done.restored', { revision, from: restoredFrom }) : tm('preview.done.title', { revision }) });
+			toast.success(restartText, {
+				title: restoredFrom ? tm('preview.done.restored', { revision, from: restoredFrom }) : tm('preview.done.title', { revision }),
+				timeout: 10_000,
+				action: onundo && revision > previous ? { label: tm('preview.done.undo'), onclick: () => onundo(previous) } : undefined
+			});
 			onapplied?.(revision);
 		} catch (error) {
 			if (error instanceof StaleError) {
@@ -185,14 +217,13 @@
 	size="xl"
 	locked={applying}
 	closeOnBackdrop={false}
-	tone={newErrors ? 'danger' : preview && (preview.warnings.length || preview.removed.length) ? 'warn' : 'default'}
+	tone={blockingIssues ? 'danger' : issues.length || preview?.removed.length ? 'warn' : 'default'}
 >
-	{#if loading || !preview}
+	{#if !preview}
 		<div class="loading"><Spinner label={tm('preview.computing')} /> <span class="muted">{tm('preview.computing')}</span></div>
 	{:else}
 		<div class="stack">
-			<p class="muted">{tm('preview.intro', { revision: preview.baseRevision, next: preview.baseRevision + 1 })}</p>
-
+			{#if checkFailed}<Alert kind="warn" compact>{tm('problems.failed')}</Alert>{/if}
 			{#if preview.changes.length === 0}
 				<Alert kind="info">{tm('preview.noChange')}</Alert>
 			{/if}
@@ -203,163 +234,138 @@
 				</Alert>
 			{/if}
 
-			<div class="columns">
-				<div class="stack">
-					<section>
-						{@render heading(ListChecks, tm('preview.sections.changes'), preview.changes.length)}
-						<Diff items={preview.changes.map(toDiffItem)} maxHeight="220px" />
-					</section>
+			<section>
+				{@render heading(ListChecks, tm('preview.sections.changes'), preview.changes.length)}
+				<Diff items={preview.changes.map(toDiffItem)} maxHeight="220px" />
+			</section>
 
-					{#if preview.warnings.length}
-						<section class="stack-sm">
-							{@render heading(TriangleAlert, tm('preview.sections.warnings'), preview.warnings.length, 'warn')}
-							{#each preview.warnings as w, i (i)}
-								<Alert kind={WARNING_STATUS[w.kind]} compact>{tm(`preview.warning.${w.kind}`, { name: w.name, ...w.params })}</Alert>
-							{/each}
-						</section>
+			{#if issues.length}
+				<section class="stack-sm">
+					{@render heading(TriangleAlert, tm('preview.sections.problems'), issues.length, blockingIssues ? 'error' : 'warn')}
+					<IssueList {pack} {issues} canEdit={!applying} />
+					{#if issues.some((i) => i.actions.some((a) => a.auto))}
+						<div><Button size="sm" variant="confirm" icon={Wrench} loading={fixing} onclick={fixAll}>{tm('problems.fixAll')}</Button></div>
 					{/if}
+					{#if restoredFrom && issues.length}<p class="dim small">{tm('preview.restoreIssues')}</p>{/if}
+				</section>
+			{/if}
 
-					<section>
-						{@render heading(FileText, tm('preview.sections.changelogs'), preview.changelogs.length)}
-						{#if importantCount}
-							<Alert kind="warn" compact icon={Sparkles}>{tm('preview.important', { count: importantCount })}</Alert>
-						{/if}
-						<div class="changelogs">
-							{#each preview.changelogs as c (c.name)}
-								<details open={c.important || preview.changelogs.length <= 2}>
-									<summary>
-										<span class="mono strong">{c.name}</span>
-										<span class="mono dim">{c.from ?? '∅'} → {c.to}</span>
-										{#if c.important}<Badge status="warn" icon={TriangleAlert}>{tm('preview.importantBadge')}</Badge>{/if}
-										{#if c.downgrade}<Badge status="warn">{tm('preview.downgradeBadge')}</Badge>{/if}
-									</summary>
-									<Changelog entries={c.entries} downgrade={c.downgrade} maxHeight="200px" />
-								</details>
-							{:else}
-								<p class="dim">{tm('preview.noChangelog')}</p>
-							{/each}
-						</div>
-					</section>
-				</div>
-
-				<div class="stack">
-					<section class="stack-sm">
-						{@render heading(Boxes, tm('preview.sections.saves'), preview.saves.length, newErrors ? 'error' : 'neutral')}
-						{#each preview.saves as s (s.save.id)}
-							<div class="save">
-								<div class="save-head">
-									<a href="/saves/{s.save.id}" class="strong">{s.save.name}</a>
-									{#if s.active}<Badge status={server.distributed ? 'ok' : 'neutral'} dot>{server.distributed ? tm('preview.distributed') : tm('preview.activeSave')}</Badge>{/if}
-									<span class="spacer"></span>
-									{#each s.builtins as b (b)}<Badge status="neutral">{t(`common.dlc.${b}`)}</Badge>{:else}<span class="dim small">{tm('preview.noDlc')}</span>{/each}
+			{#if preview.removed.length}
+				<section class="stack-sm">
+					<Alert kind="warn" icon={PackageMinus} title={tm('preview.entityLossTitle')}>
+						{tm('preview.entityLoss')}
+						<span class="mono">{preview.removed.map((r) => `${r.name} ${r.version}`).join(', ')}</span>
+					</Alert>
+					{#if !mode.live}
+						{#if dump.done}
+							{#each preview.removed as r (r.name)}
+								{@const protos = removedPrototypes(r.name)}
+								<div class="protos">
+									<span class="mono strong">{r.name}</span>
+									{#if protos.length}
+										{tm('preview.prototypes', { count: protos.length })}
+										<code>{protos.join(', ')}</code>
+									{:else}
+										<span class="ok">{tm('preview.noPrototype')}</span>
+									{/if}
 								</div>
-								{#if s.skipped}
-									<p class="dim small">{tm('preview.saveSkipped', { error: s.save.errorCode ? t(`common.errors.${s.save.errorCode}`, { version: s.save.gameVersion }) : '' })}</p>
-								{:else if s.issues.length === 0}
-									<p class="ok small">{tm('preview.depsOk')}</p>
-								{:else}
-									<ul role="list" class="issues">
-										{#each s.issues as issue, i (i)}
-											<li>
-												<Badge status={issueStatus(issue)}>{issue.isNew ? tm('preview.new') : tm('preview.existing')}</Badge>
-												<span>{tm(`preview.issue.${issue.kind}`, { mod: issue.mod, dep: issue.dep, requirement: issue.requirement, found: issue.found ?? '' })}</span>
-												{#if issue.kind === 'disabled' || issue.fix}
-													<Button size="sm" variant="ghost" icon={Wrench} onclick={() => fix(issue)}>
-														{issue.kind === 'disabled' ? tm('preview.fixEnable') : tm('preview.fix', { name: issue.fix?.name ?? '', version: issue.fix?.version ?? '' })}
-													</Button>
-												{:else if issue.kind === 'requiredDlc' || issue.kind === 'conflictDlc'}
-													<Button size="sm" variant="ghost" href="/saves/{s.save.id}">{tm('preview.openSave')}</Button>
-												{/if}
-											</li>
-										{/each}
-									</ul>
+							{/each}
+						{:else if dump.running}
+							<ProgressBar value={dump.progress} label={tm('preview.dumpRunning')} status="info" size="sm" />
+						{:else}
+							<div><Button size="sm" icon={ScanSearch} onclick={analyse}>{tm('preview.dump')}</Button> <span class="dim small">{tm('preview.dumpHint')}</span></div>
+						{/if}
+					{/if}
+				</section>
+			{/if}
+
+			{#if preview.licences.length}
+				<section class="stack-sm">
+					{@render heading(ShieldAlert, tm('preview.sections.licences'), preview.licences.length, 'warn')}
+					{#each preview.licences as l (l.name)}
+						<Checkbox
+							bind:checked={acked[l.name]}
+							label={tm('preview.licenceAck', { name: l.name, version: l.version, licence: l.licenseTitle })}
+							description={l.servePublic ? tm('preview.licenceServe') : tm('preview.licenceNeverServe')}
+						/>
+					{/each}
+				</section>
+			{/if}
+
+			{#if preview.warnings.length || preview.changelogs.length || preview.downloads.length}
+				<details class="more">
+					<summary>
+						<span class="strong">{tm('preview.details')}</span>
+						{#if preview.warnings.length}<Badge status="warn">{tm('preview.detailsWarnings', { count: preview.warnings.length })}</Badge>{/if}
+						{#if importantCount}<Badge status="warn" icon={Sparkles}>{tm('preview.importantBadge')}</Badge>{/if}
+						{#if preview.downloads.length}<Badge status="neutral">{tm('preview.detailsDownloads', { count: preview.downloads.length })}</Badge>{/if}
+					</summary>
+					<div class="stack">
+						{#each preview.warnings as w, i (i)}
+							<Alert kind={WARNING_STATUS[w.kind]} compact>{tm(`preview.warning.${w.kind}`, { name: w.name, ...w.params })}</Alert>
+						{/each}
+						{#if preview.changelogs.length}
+							<section>
+								{@render heading(FileText, tm('preview.sections.changelogs'), preview.changelogs.length)}
+								<div class="changelogs">
+									{#each preview.changelogs as c (c.name)}
+										<details open={!mode.live && c.important} ontoggle={(e) => e.currentTarget.open && loadLog(c)}>
+											<summary>
+												<span class="mono strong">{c.name}</span>
+												<span class="mono dim">{c.from ?? '∅'} → {c.to}</span>
+												{#if c.important}<Badge status="warn" icon={TriangleAlert}>{tm('preview.importantBadge')}</Badge>{/if}
+												{#if c.downgrade}<Badge status="warn">{tm('preview.downgradeBadge')}</Badge>{/if}
+											</summary>
+											{#if !mode.live}
+												<Changelog entries={c.entries} downgrade={c.downgrade} maxHeight="200px" />
+											{:else if logs[logKey(c)] === undefined}
+												<p class="dim small">{tm('updates.changelogLoading')}</p>
+											{:else if logs[logKey(c)] === null}
+												<Alert kind="warn" compact>{tm('updates.changelogError')}</Alert>
+											{:else}
+												<Changelog entries={logs[logKey(c)] ?? []} maxHeight="200px" />
+											{/if}
+										</details>
+									{/each}
+								</div>
+							</section>
+						{/if}
+						{#if preview.downloads.length}
+							<section class="stack-sm">
+								{@render heading(ArrowDownToLine, tm('preview.sections.downloads'), preview.downloads.length, 'info')}
+								<ul role="list" class="downloads">
+									{#each preview.downloads as d (d.name)}
+										<li><span class="mono">{d.name} {d.version}</span>{#if d.size}<span class="dim num">{formatBytes(d.size)}</span>{/if}</li>
+									{/each}
+								</ul>
+								{#if downloadTotal}<p class="dim small">{tm('preview.downloadTotal', { size: formatBytes(downloadTotal) })}</p>{/if}
+							</section>
+						{/if}
+						{#if preview.saves.length > 1}
+							<p class="dim small">{tm('preview.sections.saves')} : {preview.saves.map((s) => s.save.name).join(', ')}</p>
+						{/if}
+					</div>
+				</details>
+			{/if}
+
+			{#if !mode.live}
+				<div class="apply">
+					<Textarea label={tm('preview.comment')} bind:value={comment} rows={2} optional maxlength={200} />
+					{#if live}
+						{#if server.isRunning}
+							<div class="stack-sm">
+								<Segmented options={restartOptions} bind:value={restart} size="sm" label={tm('preview.restart.label')} />
+								{#if restart === 'at'}
+									<TextInput label={tm('preview.restart.time')} bind:value={restartAt} size="sm" mono maxlength={5} placeholder="04:30" error={timeInvalid ? tm('preview.restart.timeInvalid') : null} />
 								{/if}
-								{#if !s.active && !s.skipped && preview.changes.length}
-									<p class="dim small">{tm('preview.otherSaveBackup')}</p>
-								{/if}
+								<p class="dim small">{tm(`preview.restart.hint.${restart}`)}</p>
 							</div>
 						{:else}
-							<p class="dim">{tm('preview.noSave')}</p>
-						{/each}
-					</section>
-
-					{#if preview.removed.length}
-						<section class="stack-sm">
-							{@render heading(PackageMinus, tm('preview.sections.removed'), preview.removed.length, 'error')}
-							<Alert kind="error" compact title={tm('preview.entityLossTitle')}>{tm('preview.entityLoss')}</Alert>
-							<ul role="list" class="removed">
-								{#each preview.removed as r (r.name)}
-									<li>
-										<span class="mono strong">{r.name}</span>
-										<span class="mono dim">{r.version}</span>
-										<Badge status="neutral">{r.disabled ? tm('preview.disabledBadge') : tm('preview.removedBadge')}</Badge>
-										{#if dump.done}
-											{@const protos = removedPrototypes(r.name)}
-											<div class="protos">
-												{#if protos.length}
-													{tm('preview.prototypes', { count: protos.length })}
-													<code>{protos.join(', ')}</code>
-												{:else}
-													<span class="ok">{tm('preview.noPrototype')}</span>
-												{/if}
-											</div>
-										{/if}
-									</li>
-								{/each}
-							</ul>
-							{#if dump.running}
-								<ProgressBar value={dump.progress} label={tm('preview.dumpRunning')} status="info" size="sm" />
-							{:else if !dump.done}
-								<div><Button size="sm" icon={ScanSearch} onclick={analyse}>{tm('preview.dump')}</Button> <span class="dim small">{tm('preview.dumpHint')}</span></div>
-							{/if}
-						</section>
-					{/if}
-
-					{#if preview.licences.length}
-						<section class="stack-sm">
-							{@render heading(ShieldAlert, tm('preview.sections.licences'), preview.licences.length, 'warn')}
-							{#each preview.licences as l (l.name)}
-								<Checkbox
-									bind:checked={acked[l.name]}
-									label={tm('preview.licenceAck', { name: l.name, version: l.version, licence: l.licenseTitle })}
-									description={l.servePublic ? tm('preview.licenceServe') : tm('preview.licenceNeverServe')}
-								/>
-							{/each}
-						</section>
-					{/if}
-
-					{#if preview.downloads.length}
-						<section class="stack-sm">
-							{@render heading(ArrowDownToLine, tm('preview.sections.downloads'), preview.downloads.length, 'info')}
-							<ul role="list" class="downloads">
-								{#each preview.downloads as d (d.name)}
-									<li><span class="mono">{d.name} {d.version}</span><span class="dim num">{formatBytes(d.size)}</span></li>
-								{/each}
-							</ul>
-							<p class="dim small">{tm('preview.downloadTotal', { size: formatBytes(downloadTotal) })}</p>
-						</section>
+							<Alert kind="info" compact>{tm('preview.serverStopped')}</Alert>
+						{/if}
 					{/if}
 				</div>
-			</div>
-
-			<div class="apply">
-				<Textarea label={tm('preview.comment')} bind:value={comment} rows={2} optional maxlength={200} />
-				{#if live}
-					{#if server.isRunning && mode.live}
-						<Alert kind="info" compact>{tm('preview.done.nextRestart')}</Alert>
-					{:else if server.isRunning}
-						<div class="stack-sm">
-							<Segmented options={restartOptions} bind:value={restart} size="sm" label={tm('preview.restart.label')} />
-							{#if restart === 'at'}
-								<TextInput label={tm('preview.restart.time')} bind:value={restartAt} size="sm" mono maxlength={5} placeholder="04:30" error={timeInvalid ? tm('preview.restart.timeInvalid') : null} />
-							{/if}
-							<p class="dim small">{tm(`preview.restart.hint.${restart}`)}</p>
-						</div>
-					{:else}
-						<Alert kind="info" compact>{tm('preview.serverStopped')}</Alert>
-					{/if}
-				{/if}
-			</div>
+			{/if}
 
 			{#if applying && job}
 				<ProgressBar value={job.progress ?? undefined} label={job.step ? t(job.step.key, job.step.params) : t('common.jobKind.apply_changes')} status="info" />
@@ -387,18 +393,6 @@
 		justify-content: center;
 	}
 
-	.columns {
-		display: grid;
-		grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-		gap: var(--sp-4);
-	}
-
-	@media (max-width: 1000px) {
-		.columns {
-			grid-template-columns: 1fr;
-		}
-	}
-
 	.stack-sm {
 		display: flex;
 		flex-direction: column;
@@ -421,6 +415,10 @@
 		margin-top: var(--sp-2);
 	}
 
+	.more > .stack {
+		padding-top: var(--sp-2);
+	}
+
 	details summary {
 		display: flex;
 		align-items: center;
@@ -429,25 +427,6 @@
 		padding: var(--sp-1) 0;
 	}
 
-	.save {
-		padding: var(--sp-2) var(--sp-3);
-		background: var(--c-deep);
-		box-shadow: var(--sh-inset);
-		border-radius: var(--radius);
-		display: flex;
-		flex-direction: column;
-		gap: var(--sp-1);
-	}
-
-	.save-head {
-		display: flex;
-		align-items: center;
-		gap: var(--sp-1);
-		flex-wrap: wrap;
-	}
-
-	.issues,
-	.removed,
 	.downloads {
 		display: flex;
 		flex-direction: column;
@@ -455,22 +434,7 @@
 		font-size: var(--fs-sm);
 	}
 
-	.issues li {
-		display: flex;
-		align-items: center;
-		gap: var(--sp-2);
-		flex-wrap: wrap;
-	}
-
-	.removed li {
-		display: flex;
-		flex-wrap: wrap;
-		align-items: center;
-		gap: var(--sp-2);
-	}
-
 	.protos {
-		flex-basis: 100%;
 		font-size: var(--fs-xs);
 		color: var(--c-text-muted);
 	}

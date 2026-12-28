@@ -6,7 +6,7 @@
 <script lang="ts">
 	import { mode } from '#lib/api/mode.ts';
 	import { onMount } from 'svelte';
-	import { Bell, Gamepad2, Globe, Hourglass, KeyRound, RefreshCw, Save as SaveIcon, Settings, SlidersHorizontal } from '@lucide/svelte';
+	import { Bell, CloudUpload, Gamepad2, Gauge, Globe, Hourglass, KeyRound, RefreshCw, Save as SaveIcon, Settings, SlidersHorizontal } from '@lucide/svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { t } from '#lib/i18n/index.ts';
@@ -14,17 +14,19 @@
 	import { session } from '#lib/mock/session.svelte.ts';
 	import { Alert, Badge, Button, EmptyState, PageHeader, Spinner, Tabs } from '#lib/ui/index.ts';
 	import type { TabItem } from '#lib/ui/types.ts';
+	import AlertSettings from './AlertSettings.svelte';
 	import CredentialsSettings from './CredentialsSettings.svelte';
 	import DiscordSettings from './DiscordSettings.svelte';
 	import GameSettings from './GameSettings.svelte';
 	import NetworkSettings from './NetworkSettings.svelte';
 	import PreferencesSettings from './PreferencesSettings.svelte';
+	import RemoteSettings from './RemoteSettings.svelte';
 	import SavingSettings from './SavingSettings.svelte';
 	import ShutdownSettings from './ShutdownSettings.svelte';
 	import { settings } from './settings.svelte.ts';
 
 	const P = 'parametres-comptes.settings';
-	const TAB_IDS = ['game', 'saving', 'credentials', 'network', 'discord', 'shutdown', 'prefs'] as const;
+	const TAB_IDS = ['game', 'saving', 'remote', 'credentials', 'network', 'alerts', 'discord', 'shutdown', 'prefs'] as const;
 	type TabId = (typeof TAB_IDS)[number];
 
 	function isTab(id: string | null): id is TabId {
@@ -56,8 +58,10 @@
 		return [
 			{ id: 'game', label: t(`${P}.tabs.game`), icon: Gamepad2 },
 			{ id: 'saving', label: t(`${P}.tabs.saving`), icon: SaveIcon },
+			{ id: 'remote', label: t(`${P}.tabs.remote`), icon: CloudUpload },
 			{ id: 'credentials', label: t(`${P}.tabs.credentials`), icon: KeyRound, badge: credsMissing ? '!' : undefined },
 			{ id: 'network', label: t(`${P}.tabs.network`), icon: Globe, badge: httpUrl ? '!' : undefined },
+			{ id: 'alerts', label: t(`${P}.tabs.alerts`), icon: Gauge },
 			{ id: 'discord', label: t(`${P}.tabs.discord`), icon: Bell, badge: discordOff ? '!' : undefined },
 			{ id: 'shutdown', label: t(`${P}.tabs.shutdown`), icon: Hourglass, badge: hostShort && !mode.live ? '!' : undefined },
 			{ id: 'prefs', label: t(`${P}.tabs.prefs`), icon: SlidersHorizontal }
@@ -91,8 +95,10 @@
 			{#snippet children(current)}
 				<div hidden={current !== 'game'}><GameSettings ongoto={select} /></div>
 				<div hidden={current !== 'saving'}><SavingSettings /></div>
+				<div hidden={current !== 'remote'}><RemoteSettings /></div>
 				<div hidden={current !== 'credentials'}><CredentialsSettings /></div>
 				<div hidden={current !== 'network'}><NetworkSettings ongoto={select} /></div>
+				<div hidden={current !== 'alerts'}><AlertSettings ongoto={select} /></div>
 				<div hidden={current !== 'discord'}><DiscordSettings /></div>
 				<div hidden={current !== 'shutdown'}><ShutdownSettings ongoto={select} /></div>
 				<div hidden={current !== 'prefs'}><PreferencesSettings /></div>

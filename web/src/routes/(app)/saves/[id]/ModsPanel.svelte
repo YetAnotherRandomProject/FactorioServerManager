@@ -5,14 +5,19 @@
 -->
 <script lang="ts">
 	import { mode } from '#lib/api/mode.ts';
-	import { Boxes, Globe, Server, Wrench } from '@lucide/svelte';
+	import { Boxes, FlaskConical, Globe, Server, SlidersHorizontal, Wrench } from '@lucide/svelte';
 	import { formatDate, shortHash, t } from '#lib/i18n/index.ts';
 	import { SAVE_LAST_RUNS, modFile } from '#lib/mock/core.ts';
 	import { saves } from '#lib/mock/saves.svelte.ts';
 	import { compareMods, headerSnapshot, lastRunSnapshot, packSnapshot, serveReason, type CompareRow } from '#lib/mock/saves.ts';
 	import type { Save } from '#lib/mock/types.ts';
-	import { Alert, Badge, Panel, Segmented, Table, Toggle, Tooltip } from '#lib/ui/index.ts';
+	import { Alert, Badge, Button, Panel, Segmented, Table, Toggle, Tooltip } from '#lib/ui/index.ts';
 	import type { Column, Status } from '#lib/ui/types.ts';
+	import { listKey } from '#lib/mock/modcheck.ts';
+	import { untrack } from 'svelte';
+	import { session } from '#lib/mock/session.svelte.ts';
+	import ModTest from '../../modpacks/[id]/ModTest.svelte';
+	import { packs } from '../../modpacks/packs.svelte.ts';
 	import { crcHex } from '../text.ts';
 
 	interface Props {
@@ -44,15 +49,33 @@
 		sha1: string | null;
 		state: LiveState;
 	}
-	const liveAll = $derived<LiveRow[]>(
-		save.headerMods.map((h) => {
+	const liveAll = $derived<LiveRow[]>([
+		...save.headerMods.map((h) => {
 			const m = pack?.mods.find((x) => x.name === h.name);
 			const state: LiveState = BUILTIN.has(h.name) ? 'builtin' : !m ? 'missing' : !m.enabled ? 'disabled' : !m.sha1 ? 'missing' : m.version !== h.version ? 'nearest' : 'present';
 			return { name: h.name, header: h.version, crc: h.crc, loaded: m?.enabled ? m.version : null, sha1: m?.sha1 ?? null, state };
-		})
-	);
+		}),
+		// Ajoutés sur le serveur : absents du fichier jusqu'à la prochaine sauvegarde du jeu.
+		...(pack?.mods ?? [])
+			.filter((m) => !BUILTIN.has(m.name) && !save.headerMods.some((h) => h.name === m.name))
+			.map((m): LiveRow => ({ name: m.name, header: '—', crc: null, loaded: m.enabled ? m.version : null, sha1: m.sha1 ?? null, state: !m.enabled ? 'disabled' : m.sha1 ? 'present' : 'missing' }))
+	]);
 	const liveRows = $derived(onlyDiff ? liveAll.filter((r) => r.state !== 'present' && r.state !== 'builtin') : liveAll);
 	const liveIssues = $derived(liveAll.filter((r) => r.state === 'missing').length);
+	/** Dépendances manquantes, conflits… (même calcul que l'écran des mods) ; null : pas encore connu. */
+	let problems = $state<number | null>(null);
+	const problemKey = $derived(mode.live && pack ? `${JSON.stringify(save.builtins)}|${listKey(pack.mods)}` : null);
+	$effect(() => {
+		if (!problemKey) return;
+		const packId = save.packId;
+		if (!packId) return;
+		let current = true;
+		untrack(() => packs.check(packId, pack?.mods ?? [])).then(
+			(p) => current && (problems = p.issues.length),
+			() => current && (problems = null)
+		);
+		return () => (current = false);
+	});
 	const liveStatus: Record<LiveState, Status> = { present: 'ok', missing: 'error', nearest: 'warn', disabled: 'neutral', builtin: 'neutral' };
 	const liveColumns = $derived<Column<LiveRow>[]>([
 		{ key: 'name', label: t('saves.mods.col.mod'), sortable: true, sortValue: (r) => r.name.toLowerCase(), cell: liveNameCell },
@@ -121,13 +144,29 @@
 	<Badge status={kindStatus[row.kind]}>{t(`saves.compare.kind.${row.kind}`)}</Badge>
 {/snippet}
 
+{#if pack}
+	<Panel title={t('suivi.modTest.title')} icon={FlaskConical}>
+		<div class="stack">
+			<p class="dim small">{t('suivi.modTest.intro')}</p>
+			<ModTest packId={pack.id} branch={save.branch} mods={pack.mods} canEdit={session.can('game.manage')} />
+		</div>
+	</Panel>
+{/if}
+
 {#if mode.live}
 <Panel title={t('saves.mods.title')} icon={Boxes} subtitle={t('common.units.mods', { count: liveAll.length })}>
 	{#snippet actions()}
+		<Button size="sm" variant="primary" icon={SlidersHorizontal} href="/modpacks/{save.packId}">{t('saves.mods.live.manage')}</Button>
 		<Toggle bind:checked={onlyDiff} size="sm" label={t('saves.mods.live.onlyIssues', { count: liveAll.filter((r) => r.state !== 'present' && r.state !== 'builtin').length })} />
 	{/snippet}
 	<div class="stack">
 		<p class="dim small">{t('saves.mods.live.intro')}</p>
+		{#if problems}
+			<Alert kind="error" compact>
+				{t('saves.mods.live.problems', { count: problems })}
+				{#snippet actions()}<Button size="sm" href="/modpacks/{save.packId}">{t('saves.mods.live.solve')}</Button>{/snippet}
+			</Alert>
+		{/if}
 		{#if liveIssues > 0}
 			<Alert kind="warn" compact>{t('saves.mods.live.missingAlert', { count: liveIssues })}</Alert>
 		{:else}

@@ -166,6 +166,8 @@ fn status_json(app: &App) -> Value {
         "save": save.map(|s| json!({ "id": s.id, "name": s.name, "game_version": s.game_version })),
         "uptime": st.started_at.map(|t| now().saturating_sub(t)),
         "disk": disk,
+        "stop_grace": app.cfg.stop_grace.as_secs(),
+        "alerts": crate::alerts::current(app),
         "jobs_running": app.jobs.list().iter().filter(|j| j.status == crate::jobs::JobStatus::Running).count(),
     })
 }
@@ -193,6 +195,11 @@ struct MetricsQuery {
 /// Historique des ressources (`day` ou `week`), échantillonné par le manager.
 async fn metrics(_u: User, Query(q): Query<MetricsQuery>) -> Json<Value> {
     Json(json!({ "samples": crate::metrics::history(q.range.as_deref().unwrap_or("day")) }))
+}
+
+/// Derniers événements du serveur et de la partie, du plus récent au plus ancien.
+async fn events(_u: User) -> Json<Value> {
+    Json(json!({ "events": crate::feed::list() }))
 }
 
 async fn logs(State(app): State<App>, _u: User) -> Json<Value> {
@@ -237,6 +244,12 @@ struct StartBody {
 
 /// Lance la préparation (installation du headless si besoin, mods, --sync-mods) puis le jeu.
 pub(crate) fn launch(app: &App, save_id: String) -> Result<(), ApiError> {
+    launch_on(app, save_id, None)
+}
+
+/// Comme `launch`, en gardant la version `keep` si elle est encore installée : la relance après un
+/// plantage ne change jamais de version du jeu.
+pub(crate) fn launch_on(app: &App, save_id: String, keep: Option<String>) -> Result<(), ApiError> {
     let save = app.db().saves.iter().find(|s| s.id == save_id).cloned().ok_or_else(|| ApiError::not_found("save"))?;
     if !save.ready() {
         return Err(ApiError::conflict("des mods manquent encore pour cette save"));
@@ -250,8 +263,11 @@ pub(crate) fn launch(app: &App, save_id: String) -> Result<(), ApiError> {
         let a = app.clone();
         let s = save.clone();
         let prepared = tokio::task::spawn_blocking(move || -> anyhow::Result<Launch> {
-            let version = match headless::pick_installed(&a, &s.game_version, s.headless_version.as_deref()) {
-                Some(v) => v,
+            let kept = keep.filter(|v| headless::executable(&a, v).is_some());
+            let mut version = match kept.map(Ok).or_else(|| {
+                headless::pick_installed(&a, &s.game_version, s.headless_version.as_deref()).map(|v| crate::upgrade::choose(&a, &s, v, job))
+            }) {
+                Some(v) => v?,
                 None => {
                     let v = headless::latest_in_branch(&a, &s.game_version)?;
                     a.game.push("manager", format!("Installation de Factorio {v} pour cette save"));
@@ -259,12 +275,25 @@ pub(crate) fn launch(app: &App, save_id: String) -> Result<(), ApiError> {
                     v
                 }
             };
-            let exe = headless::executable(&a, &version).ok_or_else(|| anyhow!("Factorio {version} introuvable"))?;
-            a.jobs.progress(job, Some(0.85), "Préparation des mods");
-            let run_dir = saves::prepare_run(&a, &s, &exe, &|m: String| {
-                a.jobs.progress(job, None, m.clone());
-                a.game.push("manager", m);
-            })?;
+            let prepare = |version: &str| -> anyhow::Result<_> {
+                let exe = headless::executable(&a, version).ok_or_else(|| anyhow!("Factorio {version} introuvable"))?;
+                a.jobs.progress(job, Some(0.85), "Préparation des mods");
+                let run_dir = saves::prepare_run(&a, &s, &exe, &|m: String| {
+                    a.jobs.progress(job, None, m.clone());
+                    a.game.push("manager", m);
+                })?;
+                Ok((exe, run_dir))
+            };
+            let (exe, run_dir) = match prepare(&version) {
+                Ok(r) => r,
+                Err(e) => match crate::upgrade::fallback(&a, &s.id, &version, &format!("{e:#}")) {
+                    Some(old) => {
+                        version = old;
+                        prepare(&version)?
+                    }
+                    None => return Err(e),
+                },
+            };
             Ok(Launch {
                 exe,
                 run_dir,
@@ -471,16 +500,20 @@ async fn save_mod_choice(
     if let Some(r) = &b.replacement {
         r.parse::<fmm_core::version::Version>().map_err(|_| ApiError::bad("version invalide"))?;
     }
-    app.update(|db| {
-        if let Some(s) = db.saves.iter_mut().find(|s| s.id == id)
-            && let Some(m) = s.mods.iter_mut().find(|m| m.name == name)
-        {
+    let changed = app.update(|db| {
+        let s = db.saves.iter_mut().find(|s| s.id == id)?;
+        let before = s.mods.clone();
+        if let Some(m) = s.mods.iter_mut().find(|m| m.name == name) {
             m.replacement = b.replacement.clone();
             if m.status != ModStatus::Builtin {
                 m.status = ModStatus::Missing;
             }
         }
+        Some((before, s.mods.clone()))
     })?;
+    if let Some((before, after)) = changed {
+        crate::modcheck::remember(&app, &id, Some(&u.0.username), &before, &after);
+    }
     let has_creds = !app.db().settings.factorio_token.is_empty();
     app.update(|db| {
         if let Some(s) = db.saves.iter_mut().find(|s| s.id == id) {
@@ -865,15 +898,16 @@ async fn branch_switch(State(app): State<App>, u: User, Path(branch): Path<Strin
         return Ok(Json(json!({ "result": "done" })));
     }
     app.audit(Some(&u.0.username), "headless.switch", &branch, json!({ "when_empty": b.when_empty }));
-    if b.when_empty && !st.players.is_empty() {
+    if b.when_empty && !crate::players::confirmed_empty(&app).await {
         let mut l = SWITCH_WHEN_EMPTY.lock().unwrap();
         if !l.contains(&branch) {
             l.push(branch);
         }
         return Ok(Json(json!({ "result": "scheduled" })));
     }
-    restart_game(&app)?;
-    Ok(Json(json!({ "result": "done" })))
+    // La partie continue pendant le test des mods ; elle ne redémarre que s'il réussit.
+    tokio::spawn(crate::upgrade::switch(app, b.when_empty));
+    Ok(Json(json!({ "result": "testing" })))
 }
 
 async fn branch_switch_cancel(State(_app): State<App>, u: User, Path(branch): Path<String>) -> ApiResult {
@@ -964,12 +998,40 @@ async fn headless_catalog(State(app): State<App>, _u: User) -> ApiResult {
 async fn headless_installed(State(app): State<App>, _u: User) -> Json<Value> {
     let branches = app.db().settings.branches.clone();
     let scheduled = SWITCH_WHEN_EMPTY.lock().unwrap().clone();
+    let checked = headless::LAST_CHECK.lock().unwrap().clone();
     Json(json!({
         "installed": headless::installed(&app),
         "installing": app.jobs.running("install"),
         "branches": branches,
         "switch_when_empty": scheduled,
+        "policy": if app.db().settings.switch_when_empty { "when_empty" } else { "admin_start" },
+        "checked_at": checked.as_ref().map(|c| c.0),
+        "check_error": checked.and_then(|c| c.1),
     }))
+}
+
+#[derive(Deserialize)]
+struct PolicyBody {
+    policy: String,
+}
+
+async fn headless_policy(State(app): State<App>, u: User, Json(b): Json<PolicyBody>) -> ApiResult {
+    u.require(Role::Admin)?;
+    let when_empty = match b.policy.as_str() {
+        "when_empty" => true,
+        "admin_start" => false,
+        _ => return Err(ApiError::bad("politique inconnue")),
+    };
+    app.update(|db| db.settings.switch_when_empty = when_empty)?;
+    app.audit(Some(&u.0.username), "settings.update", "headless.switch_policy", json!({ "policy": b.policy }));
+    Ok(Json(json!({})))
+}
+
+/// Vérifie tout de suite factorio.com ; les nouvelles versions se téléchargent en arrière-plan.
+async fn headless_check(State(app): State<App>, u: User) -> ApiResult {
+    u.require(Role::Admin)?;
+    let checks = tokio::task::spawn_blocking(move || headless::check_updates(&app)).await.map_err(|e| anyhow!("{e}"))??;
+    Ok(Json(json!({ "branches": checks })))
 }
 
 #[derive(Deserialize)]
@@ -999,6 +1061,9 @@ async fn headless_uninstall(State(app): State<App>, u: User, Path(version): Path
     if st.version.as_deref() == Some(&version) && st.status != Status::Stopped {
         return Err(ApiError::conflict("cette version fait tourner la partie en cours"));
     }
+    if let Some(why) = headless::needed(&app, &version) {
+        return Err(ApiError::conflict(why));
+    }
     headless::uninstall(&app, &version).map_err(|e| ApiError::bad(e.to_string()))?;
     app.audit(Some(&u.0.username), "headless.uninstall", &version, json!({}));
     Ok(Json(json!({})))
@@ -1018,13 +1083,14 @@ fn settings_json(app: &App) -> Value {
             "configured": !s.discord.url.is_empty(),
             "url_masked": crate::notify::masked(&s.discord.url),
             "locale": s.discord.locale,
-            "events": s.discord.events,
+            "events": s.discord.all_events(),
             "last_test": s.discord.last_test.as_ref().map(|(at, ok, err)| json!({ "at": at, "ok": ok, "error": err })),
             "updated_at": s.discord.updated_at,
             "updated_by": s.discord.updated_by,
         },
         "shutdown": s.shutdown,
         "schedule_defaults": s.schedule_defaults,
+        "alerts": s.alerts,
     })
 }
 
@@ -1046,6 +1112,7 @@ struct SettingsBody {
     shutdown: Option<crate::state::Shutdown>,
     schedule_defaults: Option<crate::state::ScheduleDefaults>,
     discord: Option<DiscordBody>,
+    alerts: Option<crate::alerts::AlertSettings>,
 }
 
 #[derive(Deserialize)]
@@ -1108,6 +1175,7 @@ async fn settings_put(State(app): State<App>, u: User, Json(b): Json<SettingsBod
         ("discord", b.discord.is_some()),
         ("shutdown", b.shutdown.is_some()),
         ("saving", b.schedule_defaults.is_some()),
+        ("alerts", b.alerts.is_some()),
     ]
         .iter()
         .filter(|(_, x)| *x)
@@ -1137,6 +1205,9 @@ async fn settings_put(State(app): State<App>, u: User, Json(b): Json<SettingsBod
             d.every_h = d.every_h.clamp(1, 168);
             d.keep = d.keep.clamp(1, 100);
             db.settings.schedule_defaults = d;
+        }
+        if let Some(a) = b.alerts {
+            db.settings.alerts = a.clamped();
         }
         if let Some(d) = b.discord {
             let cur = &mut db.settings.discord;
@@ -1268,6 +1339,7 @@ pub fn router(app: App) -> Router {
         .route("/logout", post(logout))
         .route("/status", get(status))
         .route("/metrics", get(metrics))
+        .route("/events", get(events))
         .route("/logs", get(logs))
         .route("/logs/stream", get(logs_stream))
         .route("/console", post(console))
@@ -1296,6 +1368,8 @@ pub fn router(app: App) -> Router {
         .route("/headless", get(headless_installed))
         .route("/headless/catalog", get(headless_catalog))
         .route("/headless/install", post(headless_install))
+        .route("/headless/check", post(headless_check))
+        .route("/headless/policy", axum::routing::put(headless_policy))
         .route("/headless/{version}", delete(headless_uninstall))
         .route("/settings", get(settings_get).put(settings_put))
         .route("/accounts", get(accounts_list).post(accounts_create))
@@ -1304,6 +1378,12 @@ pub fn router(app: App) -> Router {
         .route("/jobs", get(jobs))
         .merge(crate::extra::routes())
         .merge(crate::modinfo::routes())
+        .merge(crate::modcheck::routes())
+        .merge(crate::modtest::routes())
+        .merge(crate::upgrade::routes())
+        .merge(crate::bench::routes())
+        .merge(crate::worldmap::routes())
+        .merge(crate::remote::routes())
         .merge(crate::plugins::routes())
         .fallback(|| async { ApiError::not_found("route") })
         .with_state(app.clone());
@@ -1311,31 +1391,38 @@ pub fn router(app: App) -> Router {
     Router::new().nest("/api", api.layer(axum::middleware::from_fn(log_errors))).fallback_service(web)
 }
 
+async fn asked_to_stop() {
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
+}
+
 pub async fn serve(app: App) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(app.cfg.listen).await?;
     tracing::info!("Interface web : http://{}", app.cfg.listen);
     let router = router(app.clone());
     let shutdown_app = app.clone();
-    axum::serve(listener, router)
-        .with_graceful_shutdown(async move {
-            let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("SIGTERM");
+    // Pas d'attente des connexions ouvertes : le journal en direct d'un simple onglet ne se ferme
+    // jamais et retiendrait le conteneur jusqu'à ce que Docker le tue.
+    tokio::select! {
+        r = axum::serve(listener, router) => r?,
+        _ = asked_to_stop() => {
+            tracing::info!("Arrêt demandé");
+            let quit = async {
+                let _ = tokio::join!(
+                    game::stop_now(&shutdown_app, shutdown_app.cfg.stop_grace),
+                    tokio::time::timeout(std::time::Duration::from_secs(2), crate::plugins::stop_all(&shutdown_app)),
+                );
+            };
+            // Un second signal coupe court.
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => {}
-                _ = term.recv() => {}
+                _ = quit => {}
+                _ = asked_to_stop() => {}
             }
-            // Arrêt propre de la partie avant de quitter (sauvegarde).
-            if shutdown_app.game.state().status != Status::Stopped {
-                let _ = game::stop(&shutdown_app);
-                for _ in 0..360 {
-                    if shutdown_app.game.state().status == Status::Stopped {
-                        break;
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                }
-            }
-            crate::plugins::stop_all(&shutdown_app).await;
-        })
-        .await?;
+        }
+    }
     Ok(())
 }
 

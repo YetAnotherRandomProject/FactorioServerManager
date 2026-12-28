@@ -31,6 +31,7 @@
 	} from '#lib/ui/index.ts';
 	import type { Column, KeyValueItem, MenuItem, Status } from '#lib/ui/types.ts';
 	import BranchTable from './BranchTable.svelte';
+	import CleanupDialog from './CleanupDialog.svelte';
 	import InstallDialog from './InstallDialog.svelte';
 	import PinDialog from './PinDialog.svelte';
 	import SwitchDialog from './SwitchDialog.svelte';
@@ -39,6 +40,7 @@
 
 	const canManage = $derived(session.can('game.manage'));
 
+	let cleanupOpen = $state(false);
 	let installOpen = $state(false);
 	let installTarget = $state<string | null>(null);
 	let switchOpen = $state(false);
@@ -79,14 +81,15 @@
 	async function check() {
 		results = null;
 		const r = await headless.check();
+		if (!r) return;
 		results = r;
 		const downloaded = r.filter((x) => x.result === 'downloaded').length;
 		if (downloaded) toast.info(t('partie-headless-copies.headless.check.downloading', { count: downloaded }));
 		else toast.success(t('partie-headless-copies.headless.check.upToDate'));
 	}
 
-	function changePolicy(policy: SwitchPolicy) {
-		headless.setPolicy(policy);
+	async function changePolicy(policy: SwitchPolicy) {
+		if (!(await headless.setPolicy(policy))) return;
 		toast.success(t(`partie-headless-copies.headless.policy.saved.${policy}`));
 	}
 
@@ -146,8 +149,8 @@
 			items.push({ label: t('partie-headless-copies.headless.installs.pinHere', { branch: i.branch }), icon: Pin, onclick: () => openPin(i.branch, i.version) });
 		}
 		items.push({ label: t('partie-headless-copies.headless.installs.showInCatalog'), icon: Library, onclick: () => browse(i.branch) });
-		if (role === 'retired' || role === 'unused') {
-			const deletable = headless.canDelete(i);
+		const deletable = headless.canDelete(i);
+		if (role === 'retired' || role === 'unused' || deletable) {
 			items.push({
 				label: deletable ? t('partie-headless-copies.headless.installs.delete', { version: i.version }) : t('partie-headless-copies.headless.installs.cannotDelete'),
 				icon: Trash2,
@@ -179,7 +182,7 @@
 		{
 			label: t('partie-headless-copies.headless.host.lastCheck'),
 			value: mode.live
-				? formatRelative(headless.checkedAt, clock.now)
+				? `${formatRelative(headless.checkedAt, clock.now)} · ${t('partie-headless-copies.headless.host.hourly')}`
 				: `${formatRelative(headless.checkedAt, clock.now)} · ${t('partie-headless-copies.headless.host.nightly', { time: SERVER.nightlyCheckAt })}`
 		}
 	]);
@@ -235,6 +238,9 @@
 		{#snippet actions()}
 			<Button icon={RefreshCw} loading={headless.checking} onclick={check}>{t('partie-headless-copies.headless.check.button')}</Button>
 			{#if canManage}
+				<Button icon={Trash2} disabled={headless.removable.length === 0} onclick={() => (cleanupOpen = true)}>
+					{t('partie-headless-copies.headless.cleanup.button', { count: headless.removable.length })}
+				</Button>
 				<Button variant="primary" icon={Download} onclick={() => browse()}>{t('partie-headless-copies.headless.install.open')}</Button>
 			{/if}
 		{/snippet}
@@ -365,6 +371,7 @@
 	</Panel>
 </div>
 
+<CleanupDialog bind:open={cleanupOpen} />
 <InstallDialog bind:open={installOpen} version={installTarget} />
 <SwitchDialog bind:open={switchOpen} branch={switchBranch} />
 <PinDialog bind:open={pinOpen} branch={pinBranch} preset={pinPreset} />

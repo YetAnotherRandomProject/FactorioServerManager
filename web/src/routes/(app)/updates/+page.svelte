@@ -1,7 +1,8 @@
 <!--
 	Écran 10 : mises à jour proposées par la vérification nocturne (PLAN.md §3.7, §6.2).
 	Propositions groupées par pack, changelog dépliable, « préparer le changement » (ouvre la
-	boîte d'aperçu du pack). Rien n'est jamais appliqué automatiquement.
+	boîte d'aperçu du pack). Rien n'est jamais appliqué automatiquement. Les mods épinglés sont
+	dans une liste à part, décochés par défaut.
 -->
 <script lang="ts">
 	import { mode } from '#lib/api/mode.ts';
@@ -16,6 +17,7 @@
 		Globe,
 		PackageCheck,
 		Pin,
+		PinOff,
 		RefreshCw,
 		RotateCcw,
 		Sparkles,
@@ -58,7 +60,11 @@
 			);
 		}
 	}
-	let selection = $state<Record<number, boolean>>({});
+	/** Choix faits à la main ; les numéros des propositions changent à chaque vérification, pas cette clé. */
+	let selection = $state<Record<string, boolean>>({});
+	const selKey = (p: UpdateProposal): string => `${p.packId}|${p.name}|${p.toVersion}`;
+	/** Coché d'office, sauf si le mod est épinglé. */
+	const isChosen = (p: UpdateProposal): boolean => selection[selKey(p)] ?? !pinned(p);
 	let checking = $state(false);
 
 	const canEdit = $derived(session.can('game.manage'));
@@ -84,14 +90,18 @@
 
 	const groups = $derived(
 		packs.packs
-			.map((pack) => ({ pack, items: packs.proposals.filter((p) => p.packId === pack.id && inView(p)) }))
+			.map((pack) => {
+				const items = packs.proposals.filter((p) => p.packId === pack.id && inView(p));
+				const apart = (p: UpdateProposal) => p.status === 'open' && pinned(p);
+				return { pack, items, free: items.filter((p) => !apart(p)), pinned: items.filter(apart) };
+			})
 			.filter((g) => g.items.length > 0)
 	);
 
 	const importantCount = $derived(packs.proposals.filter((p) => p.status === 'open' && p.important).length);
 
 	function pinned(p: UpdateProposal): boolean {
-		return !!packs.get(p.packId)?.mods.find((m) => m.name === p.name)?.pinned;
+		return packs.isPinned(p.packId, p.name);
 	}
 
 	function title(name: string): string {
@@ -99,11 +109,18 @@
 	}
 
 	function selectedIn(packId: string): number[] {
-		return packs.proposals.filter((p) => p.packId === packId && p.status === 'open' && selection[p.id]).map((p) => p.id);
+		return packs.proposals.filter((p) => p.packId === packId && p.status === 'open' && isChosen(p)).map((p) => p.id);
 	}
 
-	function toggleAll(packId: string, on: boolean) {
-		for (const p of packs.proposals.filter((x) => x.packId === packId && x.status === 'open')) selection[p.id] = on;
+	/** « Tout sélectionner » ne touche pas aux mods épinglés. */
+	function toggleAll(list: UpdateProposal[], on: boolean) {
+		for (const p of list) selection[selKey(p)] = on;
+	}
+
+	async function unpin(p: UpdateProposal) {
+		if (!(await packs.setPinned(p.packId, p.name, false))) return;
+		delete selection[selKey(p)];
+		toast.info(tm('detail.mods.unpinDone', { name: p.name, version: p.fromVersion }));
 	}
 
 	function prepare(packId: string, ids: number[]) {
@@ -112,7 +129,6 @@
 
 	function dismiss(p: UpdateProposal) {
 		packs.dismiss(p.id);
-		selection[p.id] = false;
 		toast.info(tm('updates.dismissed', { name: p.name, version: p.toVersion }), {
 			action: { label: t('common.actions.cancel'), onclick: () => packs.reopen(p.id) }
 		});
@@ -131,6 +147,58 @@
 		else toast.info(tm('updates.checkNothing'), { title: tm('updates.checkDone') });
 	}
 </script>
+
+{#snippet proposal(p: UpdateProposal)}
+			{@const isOpen = !!expanded[p.id]}
+			<li class="proposal" class:important={p.important && p.status === 'open'}>
+				<div class="line">
+					{#if view === 'open' && canEdit}
+						<Checkbox bind:checked={() => isChosen(p), (v) => (selection[selKey(p)] = v)} ariaLabel={tm('updates.select', { name: p.name })} />
+					{/if}
+					<IconButton icon={isOpen ? ChevronDown : ChevronRight} label={isOpen ? tm('updates.hideChangelog') : tm('updates.showChangelog')} size="sm" onclick={() => toggle(p)} />
+					<span class="name">
+						<span class="strong">{title(p.name)}</span>
+						<span class="mono dim small">{p.name}</span>
+					</span>
+					<span class="mono versions">{p.fromVersion} <span class="dim">→</span> <span class="to">{p.toVersion}</span></span>
+					<span class="badges">
+						{#if p.important}<Badge status="warn" icon={TriangleAlert}>{tm('preview.importantBadge')}</Badge>{/if}
+						{#if p.replacesPatch}<Tooltip text={tm('updates.replacesPatchHint', { from: p.fromVersion })}><Badge status="info" icon={Wrench}>{tm('updates.replacesPatch')}</Badge></Tooltip>{/if}
+						{#if p.newDeps.length}<Tooltip text={p.newDeps.join(', ')}><Badge status="info">{tm('updates.newDeps', { count: p.newDeps.length })}</Badge></Tooltip>{/if}
+						{#if pinned(p) && p.status === 'open'}<Tooltip text={tm('updates.pinnedHint')}><Badge status="warn" icon={Pin}>{tm('detail.mods.pinned')}</Badge></Tooltip>{/if}
+						{#if p.status === 'applied'}<Badge status="ok" icon={CircleCheck}>{tm('updates.status.applied')}</Badge>{/if}
+						{#if p.status === 'obsolete'}<Tooltip text={tm('updates.obsoleteHint')}><Badge status="neutral">{tm('updates.status.obsolete')}</Badge></Tooltip>{/if}
+						{#if p.status === 'dismissed'}<Badge status="neutral" icon={EyeOff}>{tm('updates.status.dismissed')}</Badge>{/if}
+					</span>
+					<span class="spacer"></span>
+					<Tooltip text={formatDate(p.createdAt, 'long')}><span class="dim small nowrap">{formatRelative(p.createdAt, clock.now)}</span></Tooltip>
+					{#if canEdit}
+						{#if p.status === 'open'}
+							{#if pinned(p)}<Button size="sm" variant="ghost" icon={PinOff} onclick={() => unpin(p)}>{t('common.actions.unpin')}</Button>{/if}
+							<Button size="sm" variant="ghost" icon={Wrench} onclick={() => prepare(p.packId, [p.id])}>{tm('updates.prepare')}</Button>
+							<Button size="sm" variant="ghost" icon={EyeOff} onclick={() => dismiss(p)}>{t('common.actions.dismiss')}</Button>
+						{:else if p.status === 'dismissed'}
+							<Button size="sm" variant="ghost" icon={Undo2} onclick={() => reopen(p)}>{tm('updates.reopen')}</Button>
+						{/if}
+					{/if}
+				</div>
+				{#if isOpen}
+					<div class="details">
+						{#if p.replacesPatch}<Alert kind="info" compact>{tm('updates.replacesPatchText', { from: p.fromVersion, to: p.toVersion })}</Alert>{/if}
+						{#if p.newDeps.length}<Alert kind="info" compact>{tm('updates.newDepsText', { deps: p.newDeps.join(', ') })}</Alert>{/if}
+						{#if !mode.live}
+							<Changelog entries={p.changelog} maxHeight="220px" />
+						{:else if logs[logKey(p)] === undefined}
+							<p class="dim small">{tm('updates.changelogLoading')}</p>
+						{:else if logs[logKey(p)] === null}
+							<Alert kind="warn" compact>{tm('updates.changelogError')}</Alert>
+						{:else}
+							<Changelog entries={logs[logKey(p)] ?? []} maxHeight="220px" />
+						{/if}
+					</div>
+				{/if}
+			</li>
+{/snippet}
 
 <svelte:head><title>{tm('updates.title')} · {t('common.app.name')}</title></svelte:head>
 
@@ -166,82 +234,43 @@
 			</div>
 
 			{#each groups as g (g.pack.id)}
-				{@const openIds = g.items.filter((p) => p.status === 'open').map((p) => p.id)}
+				{@const free = g.free.filter((p) => p.status === 'open')}
+				{@const freeChosen = free.filter(isChosen).length}
 				{@const chosen = selectedIn(g.pack.id)}
 				{@const saves = packs.savesOf(g.pack.id)}
 				<Panel title={g.pack.name} subtitle={tm('updates.groupSubtitle', { branch: g.pack.branch, revision: g.pack.revision, saves: saves.map((s) => s.name).join(', ') || '—' })} icon={Boxes}>
 					{#snippet actions()}
 						{#if view === 'open' && canEdit}
 							<Button size="sm" href="/modpacks/{g.pack.id}" variant="ghost">{tm('updates.openPack')}</Button>
-							<Button size="sm" variant="primary" icon={Wrench} onclick={() => prepare(g.pack.id, chosen.length ? chosen : openIds)}>
-								{chosen.length ? tm('updates.prepareSelected', { count: chosen.length }) : tm('updates.prepareAll', { count: openIds.length })}
+							<Button size="sm" variant="primary" icon={Wrench} disabled={!chosen.length} onclick={() => prepare(g.pack.id, chosen)}>
+								{tm('updates.prepareSelected', { count: chosen.length })}
 							</Button>
 						{:else}
 							<Button size="sm" href="/modpacks/{g.pack.id}" variant="ghost">{tm('updates.openPack')}</Button>
 						{/if}
 					{/snippet}
-					{#if view === 'open' && canEdit && openIds.length > 1}
+					{#if view === 'open' && canEdit && free.length > 1}
 						<div class="select-all">
 							<Checkbox
-								checked={chosen.length === openIds.length}
-								indeterminate={chosen.length > 0 && chosen.length < openIds.length}
+								checked={freeChosen === free.length}
+								indeterminate={freeChosen > 0 && freeChosen < free.length}
 								label={tm('updates.selectAll')}
-								onchange={(v) => toggleAll(g.pack.id, v)}
+								onchange={(v) => toggleAll(free, v)}
 							/>
 						</div>
 					{/if}
 					<ul role="list" class="proposals">
-						{#each g.items as p (p.id)}
-							{@const isOpen = !!expanded[p.id]}
-							<li class="proposal" class:important={p.important && p.status === 'open'}>
-								<div class="line">
-									{#if view === 'open' && canEdit}
-										<Checkbox bind:checked={() => !!selection[p.id], (v) => (selection[p.id] = v)} ariaLabel={tm('updates.select', { name: p.name })} />
-									{/if}
-									<IconButton icon={isOpen ? ChevronDown : ChevronRight} label={isOpen ? tm('updates.hideChangelog') : tm('updates.showChangelog')} size="sm" onclick={() => toggle(p)} />
-									<span class="name">
-										<span class="strong">{title(p.name)}</span>
-										<span class="mono dim small">{p.name}</span>
-									</span>
-									<span class="mono versions">{p.fromVersion} <span class="dim">→</span> <span class="to">{p.toVersion}</span></span>
-									<span class="badges">
-										{#if p.important}<Badge status="warn" icon={TriangleAlert}>{tm('preview.importantBadge')}</Badge>{/if}
-										{#if p.replacesPatch}<Tooltip text={tm('updates.replacesPatchHint', { from: p.fromVersion })}><Badge status="info" icon={Wrench}>{tm('updates.replacesPatch')}</Badge></Tooltip>{/if}
-										{#if p.newDeps.length}<Tooltip text={p.newDeps.join(', ')}><Badge status="info">{tm('updates.newDeps', { count: p.newDeps.length })}</Badge></Tooltip>{/if}
-										{#if pinned(p) && p.status === 'open'}<Tooltip text={tm('updates.pinnedHint')}><Badge status="warn" icon={Pin}>{tm('detail.mods.pinned')}</Badge></Tooltip>{/if}
-										{#if p.status === 'applied'}<Badge status="ok" icon={CircleCheck}>{tm('updates.status.applied')}</Badge>{/if}
-										{#if p.status === 'obsolete'}<Tooltip text={tm('updates.obsoleteHint')}><Badge status="neutral">{tm('updates.status.obsolete')}</Badge></Tooltip>{/if}
-										{#if p.status === 'dismissed'}<Badge status="neutral" icon={EyeOff}>{tm('updates.status.dismissed')}</Badge>{/if}
-									</span>
-									<span class="spacer"></span>
-									<Tooltip text={formatDate(p.createdAt, 'long')}><span class="dim small nowrap">{formatRelative(p.createdAt, clock.now)}</span></Tooltip>
-									{#if canEdit}
-										{#if p.status === 'open'}
-											<Button size="sm" variant="ghost" icon={Wrench} onclick={() => prepare(g.pack.id, [p.id])}>{tm('updates.prepare')}</Button>
-											<Button size="sm" variant="ghost" icon={EyeOff} onclick={() => dismiss(p)}>{t('common.actions.dismiss')}</Button>
-										{:else if p.status === 'dismissed'}
-											<Button size="sm" variant="ghost" icon={Undo2} onclick={() => reopen(p)}>{tm('updates.reopen')}</Button>
-										{/if}
-									{/if}
-								</div>
-								{#if isOpen}
-									<div class="details">
-										{#if p.replacesPatch}<Alert kind="info" compact>{tm('updates.replacesPatchText', { from: p.fromVersion, to: p.toVersion })}</Alert>{/if}
-										{#if p.newDeps.length}<Alert kind="info" compact>{tm('updates.newDepsText', { deps: p.newDeps.join(', ') })}</Alert>{/if}
-										{#if !mode.live}
-											<Changelog entries={p.changelog} maxHeight="220px" />
-										{:else if logs[logKey(p)] === undefined}
-											<p class="dim small">{tm('updates.changelogLoading')}</p>
-										{:else if logs[logKey(p)] === null}
-											<Alert kind="warn" compact>{tm('updates.changelogError')}</Alert>
-										{:else}
-											<Changelog entries={logs[logKey(p)] ?? []} maxHeight="220px" />
-										{/if}
-									</div>
-								{/if}
-							</li>
-						{/each}
+						{#each g.free as p (p.id)}{@render proposal(p)}{/each}
 					</ul>
+					{#if g.pinned.length}
+						<section class="pinned">
+							<h4><Pin size={14} aria-hidden="true" />{tm('updates.pinnedTitle', { count: g.pinned.length })}</h4>
+							<p class="dim small">{tm('updates.pinnedText')}</p>
+							<ul role="list" class="proposals">
+								{#each g.pinned as p (p.id)}{@render proposal(p)}{/each}
+							</ul>
+						</section>
+					{/if}
 				</Panel>
 			{:else}
 				<Panel>
@@ -375,6 +404,23 @@
 		flex-direction: column;
 		gap: var(--sp-2);
 		padding: var(--sp-2) 0 var(--sp-2) calc(var(--control-h-sm) + var(--sp-2));
+	}
+
+	.pinned {
+		margin-top: var(--sp-3);
+		padding-top: var(--sp-3);
+		border-top: 1px solid var(--c-divider);
+		display: flex;
+		flex-direction: column;
+		gap: var(--sp-2);
+	}
+
+	.pinned h4 {
+		display: flex;
+		align-items: center;
+		gap: var(--sp-2);
+		font-size: var(--fs-sm);
+		color: var(--c-heading);
 	}
 
 	.portal {

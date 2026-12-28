@@ -877,8 +877,8 @@ SIGTERM, SIGHUP et `/quit` sauvegardent aussi (spike). Un second signal **identi
 **Arrêt du manager.** SIGTERM ou SIGINT reçu par `fmm-server` (systemd ou Docker) :
 - **pas de compte à rebours** ;
 - SIGINT immédiat au jeu ;
-- budget égal au délai accordé par l'hôte moins 15 s de marge (`TimeoutStopSec` ou `stop_grace_period`) ;
-- puis sortie.
+- `FMM_STOP_GRACE` secondes (5 par défaut) pour sauvegarder, puis SIGKILL : l'arrêt propre d'une grosse carte se fait depuis l'interface, et une sauvegarde interrompue laisse la précédente intacte ;
+- puis sortie, sans attendre les connexions ouvertes ni les téléchargements ; un second signal coupe court.
 
 Le jeu ne reçoit jamais un second SIGINT.
 
@@ -1018,6 +1018,34 @@ Il n'y a **pas de copies de sauvegarde globales** ni d'écran dédié. On s'appu
 - `is_lua_command` et `is_achievement_breaking` ont un test unitaire et une cible de fuzzing.
 
 ---
+
+### 5.11 Suivi, essais et copies externes
+
+- **Mise à jour du jeu testée** (`upgrade.rs`) : avant de lancer une save avec une version plus récente de sa
+  branche, ses mods sont chargés avec cette version (`modtest.rs`, sans lancer la partie), puis la save est
+  copiée. En cas d'échec, y compris au premier démarrage, la partie reste ou revient sur l'ancienne version,
+  gardée installée. Le refus est annoncé, et réessayé quand les mods changent ou à la demande ; un
+  administrateur peut passer outre.
+- **Test des mods** : aussi disponible à la demande, avec une version au choix. Les images et sons cités mais
+  absents sont signalés (`mediacheck.rs`) : le serveur s'en passe, pas le jeu des joueurs.
+- **Alertes** (`alerts.rs`) : UPS sous un seuil pendant N minutes (hors pauses) et disque presque plein.
+- **Analyse des performances** (`bench.rs`) : `--benchmark` sur une copie récente, en priorité basse. Les
+  scripts d'un mod absent de cette copie ne sont pas mesurés par le jeu, ce que le rapport signale.
+- **Copies externes** (`remote.rs`) : copie récente de chaque save modifiée vers un stockage S3 (signature V4)
+  ou SFTP (client `sftp` d'OpenSSH et clé propre au manager, dans `/data/remote`). La rotation ne supprime
+  que les fichiers qui portent un nom de copie. Une panne est réessayée au bout d'une heure.
+- **Carte** (`worldmap.rs`, `worldmap.lua`) : une copie récente est ouverte dans un Factorio à part, où un mod
+  jetable lit la couleur de carte de chaque case et bâtiment, surface par surface (planètes moddées et
+  plateformes comprises). Seules les zones explorées sont dessinées, en images de 256 pixels à plusieurs
+  échelles. Page ouverte, la carte se redessine après une nouvelle sauvegarde, au plus toutes les 5 minutes
+  et 5 % du temps. Les joueurs n'y figurent pas encore.
+  Deux onglets, planètes et vaisseaux, avec une liste latérale : recherche, groupes repliables, vaisseaux
+  regroupés par première icône, premier mot du nom, ou l'une puis l'autre (`map/surfaces.ts`).
+  Les icônes des noms (`icons.rs`) sont composées depuis les zips des mods ; celles du jeu, absentes du
+  headless, sont lues par morceaux dans l'archive complète de factorio.com (`gamefiles.rs`, compte relié),
+  à défaut sur le wiki officiel, et restent en cache. Une carte déjà dessinée reste à jour en fond : au plus
+  toutes les 15 minutes, si la mémoire libre suffit (réglage par save). Sans image, le nom de l'icône s'affiche.
+- **Joueurs** : morts et causes (sonde), 50 dernières connexions, classement et fiche.
 
 ## 6. Interface web Svelte
 

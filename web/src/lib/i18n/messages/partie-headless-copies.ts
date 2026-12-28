@@ -200,6 +200,17 @@ export default {
 				done: 'Branche {branch} épinglée en {version}.',
 				doneNextStart: 'Branche {branch} épinglée en {version} : appliqué au prochain démarrage de la partie.'
 			},
+			cleanup: {
+				button: 'Libérer de la place ({count})',
+				title: 'Supprimer les versions inutiles',
+				text: 'Aucune partie n’a besoin de ces versions du jeu. Une version supprimée pourra être retéléchargée depuis le catalogue.',
+				empty: 'Rien à supprimer : toutes les versions installées servent encore.',
+				superseded: 'remplacée',
+				noSave: 'aucune partie sur la branche {branch}',
+				selected: 'Sélection : {count} ({size})',
+				confirm: 'Supprimer ({count})',
+				done: 'Versions supprimées : {count} ({size} libérés).'
+			},
 			installs: {
 				title: 'Versions installées',
 				subtitle: 'Dossiers en lecture seule dans /data/headless',
@@ -255,6 +266,7 @@ export default {
 				catalogValue: '{count} versions publiées, {branches} branches',
 				lastCheck: 'Dernière vérification',
 				nightly: 'chaque nuit à {time}',
+				hourly: 'toutes les heures',
 				security: 'Téléchargement gratuit et sans compte depuis factorio.com, empreinte SHA-256 vérifiée, extraction contrôlée (pas de liens sortants, de fichiers spéciaux ni de bits setuid), puis installation passée en lecture seule.'
 			},
 			steps: {
@@ -745,6 +757,17 @@ export default {
 				done: 'Branch {branch} pinned to {version}.',
 				doneNextStart: 'Branch {branch} pinned to {version}: applied on the game’s next start.'
 			},
+			cleanup: {
+				button: 'Free up space ({count})',
+				title: 'Delete unneeded versions',
+				text: 'No game needs these versions. A deleted version can be downloaded again from the catalog.',
+				empty: 'Nothing to delete: every installed version is still in use.',
+				superseded: 'superseded',
+				noSave: 'no game on branch {branch}',
+				selected: 'Selected: {count} ({size})',
+				confirm: 'Delete ({count})',
+				done: 'Versions deleted: {count} ({size} freed).'
+			},
 			installs: {
 				title: 'Installed versions',
 				subtitle: 'Read-only folders in /data/headless',
@@ -800,6 +823,7 @@ export default {
 				catalogValue: '{count} published versions, {branches} branches',
 				lastCheck: 'Last check',
 				nightly: 'every night at {time}',
+				hourly: 'every hour',
 				security: 'Free download from factorio.com without an account, SHA-256 checksum verified, checked extraction (no escaping links, special files or setuid bits), then the installation is made read-only.'
 			},
 			steps: {

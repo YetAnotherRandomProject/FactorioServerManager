@@ -23,8 +23,9 @@ services:
     volumes:
       # Tout l'état : comptes, parties, sauvegardes, mods, versions du headless.
       - fmm-data:/data
-    # Laisse le temps à la partie de sauvegarder à l'arrêt (redéploiement compris).
-    stop_grace_period: 3m
+    # Arrêt depuis Docker : rapide. La partie a FMM_STOP_GRACE secondes (5 par défaut) pour
+    # sauvegarder ; pour un arrêt propre d'une grosse carte, l'arrêter d'abord dans l'interface.
+    stop_grace_period: 15s
     healthcheck:
       test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080"]
       interval: 30s

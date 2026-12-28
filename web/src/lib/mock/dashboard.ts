@@ -1,9 +1,11 @@
 /** Données propres au tableau de bord : alertes calculées et historiques de métriques. */
-import { formatBytes, formatPercent, t } from '#lib/i18n/index.ts';
+import { formatBytes, formatPercent, formatRelative, t } from '#lib/i18n/index.ts';
 import type { Status } from '#lib/ui/types.ts';
 import { BRANCHES, HEADLESS_INSTALLS, MOD_FILES, PACKS, SAVES, SERVER } from './core.ts';
 import { server } from './instance.svelte.ts';
 import { saves } from './saves.svelte.ts';
+import { suivi } from './suivi.svelte.ts';
+import { clock } from '#lib/clock.svelte.ts';
 import { mode } from '#lib/api/mode.ts';
 import type { MetricsPoint } from './types.ts';
 import { HOUR, MOCK_NOW, seeded } from './util.ts';
@@ -23,6 +25,29 @@ export function dashboardAlerts(proposalsOpen: { packId: string }[]): DashboardA
 	const alerts: DashboardAlert[] = [];
 	if (mode.live) {
 		// Serveur réel : seules les alertes calculables depuis l'API.
+		for (const a of suivi.alerts) {
+			if (a.kind === 'ups_low') {
+				const text = t('suivi.alerts.upsText', { ups: Math.round(a.ups), when: formatRelative(a.at * 1000, clock.now) });
+				alerts.push({ id: `ups-${a.at}`, kind: 'warn', title: t('suivi.alerts.upsTitle'), text, href: `/saves/${server.activeSaveId}?tab=perf` });
+			} else if (a.kind === 'disk_low') {
+				const text = t('suivi.alerts.diskText', { free: formatBytes(a.free), total: formatBytes(a.total) });
+				alerts.push({ id: `disk-${a.at}`, kind: 'error', title: t('suivi.alerts.diskTitle'), text, href: '/headless' });
+			} else {
+				const text = t('suivi.alerts.remoteText', { saves: a.saves.join(', '), detail: a.error });
+				alerts.push({ id: `remote-${a.at}`, kind: 'error', title: t('suivi.alerts.remoteTitle'), text, href: '/settings?tab=remote' });
+			}
+		}
+		for (const save of saves.list) {
+			const b = suivi.blocked[save.id];
+			if (!b) continue;
+			alerts.push({
+				id: `upgrade-${save.id}-${b.at}`,
+				kind: 'warn',
+				title: t('suivi.upgrade.title', { version: b.version, save: save.name }),
+				text: t('suivi.upgrade.short', { from: b.from }),
+				href: `/saves/${save.id}`
+			});
+		}
 		for (const save of saves.list.filter((x) => x.status === 'needs_mods' || x.status === 'error')) {
 			alerts.push({
 				id: `needsMods-${save.id}`,

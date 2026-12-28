@@ -194,6 +194,10 @@ export type DiscordEvent =
 	| 'mod_vanished'
 	| 'backup_failed'
 	| 'backup_ok'
+	| 'ups_low'
+	| 'disk_low'
+	| 'upgrade_blocked'
+	| 'remote_failed'
 	| 'migration_done'
 	| 'players';
 
@@ -206,6 +210,10 @@ export const DISCORD_EVENTS: readonly DiscordEvent[] = [
 	'mod_vanished',
 	'backup_failed',
 	'backup_ok',
+	'ups_low',
+	'disk_low',
+	'upgrade_blocked',
+	'remote_failed',
 	'migration_done',
 	'players'
 ];
@@ -238,6 +246,10 @@ export const DISCORD_TEMPLATES: Record<Locale, Record<DiscordEvent | 'test', { t
 		headless: { title: 'Nouveau headless', text: 'Factorio 2.1.26 est prêt. Les joueurs devront mettre à jour leur jeu au prochain redémarrage.' },
 		mod_vanished: { title: 'Mod disparu du portail', text: 'loader-redux-classic 1.3.4 n’est plus sur le portail : le serveur le distribue en secours.' },
 		backup_failed: { title: 'Sauvegarde planifiée en échec', text: 'La sauvegarde planifiée de « {save} » a échoué : espace disque insuffisant.' },
+		ups_low: { title: 'Partie ralentie', text: '« {save} » tourne à 38 UPS depuis 5 min.' },
+		disk_low: { title: 'Disque presque plein', text: 'Il reste 4,2 Gio (8 %).' },
+		upgrade_blocked: { title: 'Mise à jour du jeu refusée', text: 'Les mods de « {save} » ne se chargent pas avec Factorio 2.1.28 : la partie reste en {version}.' },
+		remote_failed: { title: 'Copie externe en échec', text: '« {save} » : stockage S3 injoignable' },
 		backup_ok: { title: 'Sauvegarde planifiée terminée', text: 'Sauvegarde planifiée de « {save} » terminée (318 Mio).' },
 		migration_done: { title: 'Migration terminée', text: '« Krastorio Classique » a été migrée de 2.0 vers 2.1.' },
 		players: { title: 'Joueurs', text: 'Ferrovia a rejoint la partie (5 connectés).' }
@@ -251,6 +263,10 @@ export const DISCORD_TEMPLATES: Record<Locale, Record<DiscordEvent | 'test', { t
 		headless: { title: 'New headless', text: 'Factorio 2.1.26 is ready. Players will need to update their game at the next restart.' },
 		mod_vanished: { title: 'Mod gone from the portal', text: 'loader-redux-classic 1.3.4 is no longer on the portal: the server distributes it as a fallback.' },
 		backup_failed: { title: 'Scheduled save failed', text: 'The scheduled save of “{save}” failed: not enough disk space.' },
+		ups_low: { title: 'Slow game', text: '“{save}” has been running at 38 UPS for 5 min.' },
+		disk_low: { title: 'Disk almost full', text: '4.2 GiB left (8%).' },
+		upgrade_blocked: { title: 'Game update refused', text: 'The mods of “{save}” do not load with Factorio 2.1.28: the game stays on {version}.' },
+		remote_failed: { title: 'Off-server copy failed', text: '“{save}”: S3 storage unreachable' },
 		backup_ok: { title: 'Scheduled save completed', text: 'Scheduled save of “{save}” completed (318 MiB).' },
 		migration_done: { title: 'Migration completed', text: '“Krastorio Classique” was migrated from 2.0 to 2.1.' },
 		players: { title: 'Players', text: 'Ferrovia joined the game (5 online).' }
@@ -450,6 +466,10 @@ const db: SettingsBundle = {
 			mod_vanished: true,
 			backup_failed: true,
 			backup_ok: false,
+			ups_low: true,
+			disk_low: true,
+			upgrade_blocked: true,
+			remote_failed: true,
 			migration_done: true,
 			players: false
 		},

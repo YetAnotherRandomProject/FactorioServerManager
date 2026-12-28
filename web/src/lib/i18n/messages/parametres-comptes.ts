@@ -19,6 +19,8 @@ export default {
 				discord: 'Discord',
 				shutdown: 'Arrêt et planification',
 				saving: 'Sauvegardes',
+				remote: 'Copies externes',
+				alerts: 'Alertes',
 				prefs: 'Interface et compte'
 			},
 			locales: {
@@ -381,6 +383,10 @@ export default {
 					headless: { label: 'Nouveau headless', desc: 'Version téléchargée, en attente de bascule.' },
 					mod_vanished: { label: 'Mod disparu du portail', desc: 'Le serveur le distribue en secours.' },
 					backup_failed: { label: 'Sauvegarde planifiée en échec', desc: 'Disque plein, écriture impossible…' },
+					ups_low: { label: 'Partie ralentie', desc: 'UPS sous le seuil de l’onglet Alertes.' },
+					disk_low: { label: 'Disque presque plein', desc: 'Place libre sous le seuil de l’onglet Alertes.' },
+					upgrade_blocked: { label: 'Mise à jour du jeu refusée', desc: 'Les mods ne se chargent pas avec la nouvelle version.' },
+					remote_failed: { label: 'Copie externe en échec', desc: 'Une save n’a pas pu être envoyée hors du serveur.' },
 					backup_ok: { label: 'Sauvegarde planifiée réussie', desc: 'Chaque sauvegarde planifiée terminée.' },
 					migration_done: { label: 'Migration terminée', desc: 'Passage d’une save à une nouvelle branche.' },
 					players: { label: 'Joueurs', desc: 'Arrivées et départs (peut être bavard).' }
@@ -798,6 +804,8 @@ export default {
 				discord: 'Discord',
 				shutdown: 'Shutdown and schedule',
 				saving: 'Saves',
+				remote: 'Off-server copies',
+				alerts: 'Alerts',
 				prefs: 'Interface and account'
 			},
 			locales: {
@@ -1160,6 +1168,10 @@ export default {
 					headless: { label: 'New headless', desc: 'Version downloaded, waiting to switch.' },
 					mod_vanished: { label: 'Mod gone from the portal', desc: 'The server distributes it as a fallback.' },
 					backup_failed: { label: 'Scheduled save failed', desc: 'Disk full, write error…' },
+					ups_low: { label: 'Slow game', desc: 'UPS below the threshold of the Alerts tab.' },
+					disk_low: { label: 'Disk almost full', desc: 'Free space below the threshold of the Alerts tab.' },
+					upgrade_blocked: { label: 'Game update refused', desc: 'The mods do not load with the new version.' },
+					remote_failed: { label: 'Off-server copy failed', desc: 'A save could not be sent off the server.' },
 					backup_ok: { label: 'Scheduled save succeeded', desc: 'Every completed scheduled save.' },
 					migration_done: { label: 'Migration completed', desc: 'A save moved to a new branch.' },
 					players: { label: 'Players', desc: 'Joins and leaves (can be chatty).' }

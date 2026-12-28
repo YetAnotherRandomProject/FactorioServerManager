@@ -68,6 +68,9 @@ pub fn import(app: &App, tmp: &Path, name: &str) -> Result<SaveRec> {
         schedule: app.db().settings.schedule_defaults.for_new_save(),
         files: Default::default(),
         pending_runtime: Default::default(),
+        upgrade_blocked: None,
+        upgrade_accepted: None,
+        map_manual: false,
     };
     refresh_status(app, &mut rec);
     app.update(|db| db.saves.push(rec.clone()))?;
@@ -93,6 +96,18 @@ fn nearest(releases: &[fmm_core::portal::Release], wanted: &Version, game_branch
         .find(|v| v.0 == wanted.0 && v.1 == wanted.1)
         .or(rel.first())
         .map(|v| v.to_string())
+}
+
+/// Reporte le résultat des téléchargements sans écraser ce que l'admin a changé entre-temps
+/// (activation, version, épinglage).
+fn merge_status(mods: &mut [SaveMod], done: &[SaveMod]) {
+    for m in mods {
+        if let Some(d) = done.iter().find(|d| d.name == m.name && d.wanted() == m.wanted()) {
+            m.status = d.status.clone();
+            m.message = d.message.clone();
+            m.suggestion = d.suggestion.clone();
+        }
+    }
 }
 
 /// Télécharge les mods manquants d'une save depuis le portail (bloquant).
@@ -152,7 +167,7 @@ pub fn resolve(app: &App, id: &str, mut progress: impl FnMut(Option<f32>, String
         let snapshot = save.clone();
         app.update(|db| {
             if let Some(s) = db.saves.iter_mut().find(|s| s.id == id) {
-                s.mods = snapshot.mods;
+                merge_status(&mut s.mods, &snapshot.mods);
             }
         })?;
     }
@@ -160,7 +175,7 @@ pub fn resolve(app: &App, id: &str, mut progress: impl FnMut(Option<f32>, String
         save.mods.iter().filter(|m| m.enabled && !matches!(m.status, ModStatus::Builtin | ModStatus::Present)).map(|m| m.name.clone()).collect();
     app.update(|db| {
         if let Some(s) = db.saves.iter_mut().find(|s| s.id == id) {
-            s.mods = save.mods.clone();
+            merge_status(&mut s.mods, &save.mods);
         }
     })?;
     if !missing.is_empty() {
@@ -288,6 +303,10 @@ pub fn allow_commands(v: &str) -> &'static str {
 }
 
 pub(crate) fn link_or_copy(src: &Path, dst: &Path) -> Result<()> {
+    // Un ancien lien doit disparaître d'abord : copier par-dessus viderait le fichier d'origine.
+    if src != dst && dst.symlink_metadata().is_ok() {
+        std::fs::remove_file(dst).with_context(|| format!("remplacement de {}", dst.display()))?;
+    }
     if std::fs::hard_link(src, dst).is_err() {
         std::fs::copy(src, dst).with_context(|| format!("copie de {}", src.display()))?;
     }
@@ -426,7 +445,7 @@ fn apply_mod_choices(mods_dir: &Path, save: &SaveRec) -> Result<()> {
 }
 
 /// Dossier `data` du headless (mods intégrés), à partir de `bin/x64/factorio`.
-fn data_dir(exe: &Path) -> PathBuf {
+pub fn data_dir(exe: &Path) -> PathBuf {
     exe.ancestors().nth(3).map(|root| root.join("data")).unwrap_or_default()
 }
 
@@ -596,6 +615,7 @@ pub fn create_map(app: &App, save: &SaveRec, exe: &Path, opts: &MapOptions) -> R
             message: String::new(),
             enabled: true,
             added: false,
+            pinned: save.mods.iter().any(|m| m.name == *n && m.pinned),
         })
         .collect();
     // DLC désactivés : absents de l'en-tête, gardés désactivés pour les lancements suivants.
@@ -718,6 +738,31 @@ pub fn set_file_meta(app: &App, id: &str, file: &str, f: impl FnOnce(&mut crate:
 }
 
 /// Copie le fichier de la save (partie arrêtée) sous le nom `name`.
+/// Fichier le plus récent de la partie (nom, chemin, date) : la save, ses autosaves ou ses copies.
+/// Les copies de sécurité sont exclues : elles gardent volontairement un ancien état.
+pub fn newest_copy(app: &App, id: &str) -> Option<(String, PathBuf, u64)> {
+    let modified = |p: &Path| Some(std::fs::metadata(p).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs());
+    let main = save_file(app, id);
+    let main_at = modified(&main);
+    let copies = autosaves(app, id).into_iter().filter(|a| a.kind != "safety").filter_map(|a| Some((a.file.clone(), autosave_path(app, id, &a.file)?, a.modified)));
+    main_at.map(|t| ("save.zip".to_string(), main, t)).into_iter().chain(copies).max_by_key(|c| c.2)
+}
+
+/// Copie ce fichier dans `dest` (nom, date). L'archive est vérifiée : le jeu peut être en train
+/// d'écrire une sauvegarde.
+pub fn copy_newest(app: &App, id: &str, dest: &Path) -> Result<(String, u64)> {
+    for attempt in 0..6 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+        }
+        let (name, path, at) = newest_copy(app, id).ok_or_else(|| anyhow!("la save n'a pas de fichier"))?;
+        if std::fs::copy(&path, dest).is_ok() && std::fs::File::open(dest).is_ok_and(|f| zip::ZipArchive::new(f).is_ok()) {
+            return Ok((name, at));
+        }
+    }
+    bail!("aucune copie lisible de la save")
+}
+
 pub fn copy_current(app: &App, id: &str, name: &str) -> Result<()> {
     std::fs::copy(save_file(app, id), app.save_dir(id).join(name)).context("copie de la save")?;
     Ok(())
@@ -776,6 +821,7 @@ fn header_mods(header: &fmm_core::savefile::SaveMods) -> Vec<SaveMod> {
             message: String::new(),
             enabled: true,
             added: false,
+            pinned: false,
         })
         .collect()
 }
@@ -785,6 +831,9 @@ fn get_save(app: &App, id: &str) -> Result<SaveRec> {
 }
 
 fn put_save(app: &App, rec: SaveRec) -> Result<()> {
+    if let Ok(old) = get_save(app, &rec.id) {
+        crate::modcheck::remember(app, &rec.id, None, &old.mods, &rec.mods);
+    }
     app.update(|db| {
         if let Some(s) = db.saves.iter_mut().find(|s| s.id == rec.id) {
             *s = rec;
@@ -850,6 +899,7 @@ pub fn replace_apply(app: &App, id: &str) -> Result<SaveRec> {
             m.replacement = o.replacement.clone();
             m.enabled = o.enabled;
         }
+        m.pinned = old.iter().any(|o| o.name == m.name && o.pinned);
     }
     let disabled: Vec<SaveMod> =
         old.iter().filter(|o| !o.enabled && o.status == ModStatus::Builtin && !mods.iter().any(|m| m.name == o.name)).cloned().collect();
@@ -956,6 +1006,18 @@ pub fn delete(app: &App, id: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linking_twice_keeps_the_source() {
+        let dir = std::env::temp_dir().join(format!("fmm-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (src, dst) = (dir.join("src"), dir.join("dst"));
+        std::fs::write(&src, "mod").unwrap();
+        link_or_copy(&src, &dst).unwrap();
+        link_or_copy(&src, &dst).unwrap();
+        assert_eq!((std::fs::read(&src).unwrap(), std::fs::read(&dst).unwrap()), (b"mod".to_vec(), b"mod".to_vec()));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn enables_required_builtins() {

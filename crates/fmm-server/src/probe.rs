@@ -2,7 +2,8 @@
 //! `LD_PRELOAD`.
 //!
 //! Le manager écoute un socket Unix dans le dossier de la partie ; la sonde s'y connecte et envoie
-//! un event par ligne JSON (`{"ev": "...", "t": ms, ...}`). Les events sont publiés sur
+//! un event par ligne JSON (`{"ev": "...", "t": ms, ...}`), et chaque seconde le nombre de mises
+//! à jour de la carte (`probe_stats`, d'où viennent les UPS affichés). Les events sont publiés sur
 //! `Game::events` pour qui veut s'y abonner ; seuls l'annonce de la sonde et les pertes d'events
 //! vont dans le journal de la partie. Voir docs/PROBE.md.
 
@@ -18,7 +19,7 @@ const SOCKET: &str = "fmm-probe.sock";
 
 /// Ouvre l'écoute pour la partie qui démarre ; renvoie les variables d'environnement à donner au
 /// jeu, ou rien si la sonde est désactivée ou inadaptée à ce binaire.
-pub fn listen(app: &App, exe: &Path, run_dir: &Path) -> Option<Vec<(&'static str, OsString)>> {
+pub fn listen(app: &App, exe: &Path, run_dir: &Path, version: &str) -> Option<Vec<(&'static str, OsString)>> {
     let lib = app.cfg.probe.clone()?;
     // La sonde est construite pour x86_64 : le headless arm64 démarre sans elle.
     if !exe.components().any(|c| c.as_os_str() == "x64") {
@@ -40,7 +41,7 @@ pub fn listen(app: &App, exe: &Path, run_dir: &Path) -> Option<Vec<(&'static str
             read(&app2, stream).await;
         }
     }));
-    let mut env = vec![("LD_PRELOAD", lib.into_os_string()), ("FMM_PROBE_SOCKET", path.into_os_string())];
+    let mut env = vec![("LD_PRELOAD", lib.into_os_string()), ("FMM_PROBE_SOCKET", path.into_os_string()), ("FMM_PROBE_BRANCH", crate::state::branch_of(version).into())];
     // Le jeu est lancé avec un environnement vide : on lui transmet les réglages de la sonde.
     for k in ["FMM_PROBE_EXCLUDE", "FMM_PROBE_POSITION_MS"] {
         if let Some(v) = std::env::var_os(k) {
@@ -67,6 +68,7 @@ async fn read(app: &App, stream: UnixStream) {
                 }
                 app.game.push("manager", msg);
             }
+            Some("probe_stats") => app.game.add_updates(v["updates"].as_u64().unwrap_or(0), v["ms"].as_u64().unwrap_or(0)),
             Some("probe_dropped") => {
                 app.game.push("error", format!("Sonde : {} events perdus (file pleine ou manager déconnecté)", v["count"]));
             }

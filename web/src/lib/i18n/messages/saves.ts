@@ -518,6 +518,9 @@ export default {
 				disabled: 'Désactivé',
 				builtin: 'Intégré au jeu',
 				onlyIssues: 'À traiter seulement ({count})',
+				manage: 'Gérer les mods',
+				problems: { one: '{count} problème de dépendance ou de compatibilité', other: '{count} problèmes de dépendance ou de compatibilité' },
+				solve: 'Résoudre',
 				missingAlert: '{count} mod(s) ne sont pas encore sur le serveur : relancez le téléchargement depuis la liste des saves.',
 				allPresent: 'Tous les mods sont présents sur le serveur : la partie peut être lancée.'
 			},
@@ -1353,6 +1356,9 @@ export default {
 				disabled: 'Disabled',
 				builtin: 'Built into the game',
 				onlyIssues: 'Needing attention only ({count})',
+				manage: 'Manage mods',
+				problems: { one: '{count} dependency or compatibility problem', other: '{count} dependency or compatibility problems' },
+				solve: 'Fix',
 				missingAlert: '{count} mod(s) are not on the server yet: restart the download from the saves list.',
 				allPresent: 'All mods are on the server: the game can be started.'
 			},

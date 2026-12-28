@@ -6,7 +6,7 @@
 -->
 <script lang="ts">
 	import { mode } from '#lib/api/mode.ts';
-	import { Ban, History, ListChecks, Shield, ShieldCheck, Users } from '@lucide/svelte';
+	import { Ban, History, ListChecks, Shield, ShieldCheck, Trophy, Users } from '@lucide/svelte';
 	import { clock } from '#lib/clock.svelte.ts';
 	import { formatRelative, t } from '#lib/i18n/index.ts';
 	import { SERVER } from '#lib/mock/core.ts';
@@ -20,11 +20,15 @@
 	import HistoryTab from './HistoryTab.svelte';
 	import ListTab from './ListTab.svelte';
 	import OnlinePanel from './OnlinePanel.svelte';
+	import PlayerSheet from './PlayerSheet.svelte';
+	import RankingTab from './RankingTab.svelte';
 	import { players } from './players.svelte.ts';
 
 	let active = $state('whitelist');
 	let reconciliationOpen = $state(true);
 
+	/** Joueur dont la fiche est ouverte. */
+	let sheet = $state<string | null>(null);
 	let addOpen = $state(false);
 	let addKind = $state<PlayerListKind>('whitelist');
 	let addName = $state('');
@@ -35,6 +39,7 @@
 		{ id: 'admin', label: t('mods-joueurs.players.tabs.admin'), icon: Shield, badge: canAdmins ? players.list('admin').length : undefined, disabled: !canAdmins },
 		{ id: 'whitelist', label: t('mods-joueurs.players.tabs.whitelist'), icon: ListChecks, badge: players.list('whitelist').length },
 		{ id: 'ban', label: t('mods-joueurs.players.tabs.ban'), icon: Ban, badge: players.list('ban').length },
+		{ id: 'ranking', label: t('suivi.ranking.tab'), icon: Trophy },
 		{ id: 'history', label: t('mods-joueurs.players.tabs.history'), icon: History }
 	]);
 
@@ -129,7 +134,9 @@
 					{:else if id === 'ban'}
 						<ListTab kind="ban" onadd={(name) => openAdd('ban', name)} />
 					{:else if id === 'history'}
-						<HistoryTab onadd={openAdd} />
+						<HistoryTab onadd={openAdd} onopen={(name) => (sheet = name)} />
+					{:else if id === 'ranking'}
+						<RankingTab onopen={(name) => (sheet = name)} />
 					{/if}
 				{/snippet}
 			</Tabs>
@@ -142,6 +149,7 @@
 	</div>
 </div>
 
+<PlayerSheet bind:username={sheet} />
 <AddPlayerDialog bind:open={addOpen} kind={addKind} initialName={addName} />
 
 <style>

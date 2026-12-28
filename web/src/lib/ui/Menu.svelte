@@ -1,6 +1,7 @@
 <!--
 	Menu déroulant (actions secondaires, « … » d'une ligne). Se ferme au clic extérieur et à Échap.
-	Contenu : `items`, ou `children` pour un contenu libre (avec la fonction `close`).
+	Affiché au premier plan (popover natif) pour ne jamais être coupé par un tableau ou un panneau
+	qui défile ; s'ouvre vers le haut s'il manque de place dessous. Contenu : `items`, ou `children` pour un contenu libre (avec la fonction `close`).
 -->
 <script lang="ts">
 	import type { Snippet } from 'svelte';
@@ -36,6 +37,40 @@
 	let open = $state(false);
 	let root: HTMLDivElement | undefined = $state();
 
+	/** Place le menu contre son bouton, dans la fenêtre ; `popover` le met au-dessus de tout. */
+	function place(node: HTMLDivElement) {
+		node.showPopover();
+		const update = () => {
+			if (!root) return;
+			const gap = 4;
+			const edge = 8;
+			const r = root.getBoundingClientRect();
+			// Bouton sorti de l'écran (défilement) : le menu n'a plus d'ancre.
+			if (r.bottom < 0 || r.top > window.innerHeight) return close();
+			const { offsetWidth: w, scrollHeight: h } = node;
+			const below = window.innerHeight - r.bottom - gap - edge;
+			const above = r.top - gap - edge;
+			const up = h > below && above > below;
+			const height = Math.min(h, Math.max(up ? above : below, 80));
+			node.style.maxHeight = `${height}px`;
+			node.style.top = `${up ? r.top - gap - height : r.bottom + gap}px`;
+			const left = align === 'right' ? r.right - w : r.left;
+			node.style.left = `${Math.max(edge, Math.min(left, window.innerWidth - w - edge))}px`;
+		};
+		update();
+		const watch = new ResizeObserver(update);
+		watch.observe(node);
+		window.addEventListener('scroll', update, true);
+		window.addEventListener('resize', update);
+		return {
+			destroy() {
+				watch.disconnect();
+				window.removeEventListener('scroll', update, true);
+				window.removeEventListener('resize', update);
+			}
+		};
+	}
+
 	function close() {
 		open = false;
 	}
@@ -66,7 +101,7 @@
 		{#if label}{label}{/if}
 	</Button>
 	{#if open}
-		<div class="popover {align}" role="menu">
+		<div class="popover" role="menu" popover="manual" use:place>
 			{#if children}
 				{@render children(close)}
 			{:else}
@@ -105,9 +140,12 @@
 	}
 
 	.popover {
-		position: absolute;
-		top: calc(100% + 4px);
-		z-index: var(--z-popover);
+		position: fixed;
+		inset: auto;
+		margin: 0;
+		border: 0;
+		overflow: auto;
+		color: var(--c-text);
 		display: flex;
 		flex-direction: column;
 		min-width: 200px;
@@ -117,18 +155,11 @@
 		border-radius: var(--radius);
 	}
 
-	.right {
-		right: 0;
-	}
-
-	.left {
-		left: 0;
-	}
-
 	.item {
 		display: flex;
 		align-items: center;
 		gap: var(--sp-3);
+		flex: none;
 		height: var(--control-h);
 		padding: 0 var(--sp-3);
 		font-weight: 600;

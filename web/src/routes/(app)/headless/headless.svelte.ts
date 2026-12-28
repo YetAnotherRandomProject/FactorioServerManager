@@ -102,8 +102,25 @@ class HeadlessStore {
 
 	canDelete(i: HeadlessInstall): boolean {
 		const role = this.role(i);
-		if (role !== 'retired' && role !== 'unused') return false;
+		// Dernière version d'une branche qu'aucune save n'utilise : elle ne sert plus non plus.
+		const idle = role === 'current' && this.#abandoned(i);
+		if (role !== 'retired' && role !== 'unused' && !idle) return false;
 		return this.blockers(i).length === 0;
+	}
+
+	#abandoned(i: HeadlessInstall): boolean {
+		const running = server.state !== 'stopped' && server.installVersion === i.version;
+		return !running && this.branch(i.branch)?.pinnedVersion !== i.version && savesOfBranch(i.branch, saves.list).length === 0;
+	}
+
+	/** Versions supprimables : aucune save n'en a besoin. */
+	get removable(): HeadlessInstall[] {
+		return this.installs.filter((i) => this.canDelete(i));
+	}
+
+	/** Remplacée par une version plus récente de sa branche ? */
+	superseded(i: HeadlessInstall): boolean {
+		return this.installs.some((o) => o.branch === i.branch && o.state !== 'downloading' && compareVersions(o.version, i.version) > 0);
 	}
 
 	/* ---------------------------------------------------------- actions */
@@ -276,17 +293,27 @@ class HeadlessStore {
 		audit.record('settings.update', { kind: 'headless', id: branchName }, { channel });
 	}
 
-	setPolicy(policy: SwitchPolicy): void {
+	async setPolicy(policy: SwitchPolicy): Promise<boolean> {
 		this.policy = policy;
 		audit.record('settings.update', { kind: 'settings', id: 'headless.switch_policy' }, { policy });
+		return true;
 	}
 
 	remove(id: number): boolean {
 		const i = this.install(id);
 		if (!i || !this.canDelete(i)) return false;
 		this.installs = this.installs.filter((x) => x.id !== id);
+		this.branches = this.branches.filter((b) => this.installs.some((x) => x.branch === b.branch));
 		audit.record('headless.install', { kind: 'headless', id: i.version }, { deleted: 'true' });
 		return true;
+	}
+
+	/** Supprime plusieurs versions ; renvoie le nombre de versions supprimées. */
+	async removeMany(versions: string[]): Promise<number> {
+		return versions.filter((v) => {
+			const i = this.installs.find((x) => x.version === v);
+			return !!i && this.remove(i.id);
+		}).length;
 	}
 
 	/** Une version installée plus récente que la courante devient la version en attente de bascule. */
@@ -302,7 +329,7 @@ class HeadlessStore {
 	}
 
 	/** Vérifie factorio.com (hors branches épinglées) et télécharge la dernière patch en attente. */
-	async check(): Promise<CheckResult[]> {
+	async check(): Promise<CheckResult[] | null> {
 		this.checking = true;
 		const job = jobs.simulate('update_check', {
 			target: 'factorio.com',

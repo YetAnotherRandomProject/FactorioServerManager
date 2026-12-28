@@ -29,7 +29,6 @@
 	const busy = $derived(server.busyJob);
 	const canControl = $derived(session.can('server.control'));
 	const dlcs = $derived(save ? BUILTIN_MODS.filter((b) => save.builtins[b]) : []);
-	const graceTooShort = $derived(SERVER.hostStopGraceS < SERVER.stopTimeoutS);
 	const busyLabel = $derived(busy ? t('dashboard.control.busy', { job: t(`common.jobKind.${busy.kind}`) }) : '');
 
 	function openDialog(mode: 'stop' | 'restart') {
@@ -54,7 +53,7 @@
 		{ label: t('dashboard.status.mods'), snippet: modpack },
 		{ label: t('dashboard.status.distribution'), snippet: distribution },
 		{ label: t('dashboard.status.stopTimeout'), value: t('dashboard.status.stopTimeoutValue', { seconds: SERVER.stopTimeoutS }) },
-		{ label: t('dashboard.status.hostGrace'), snippet: hostGrace },
+		{ label: t('dashboard.status.hostGrace'), value: t('dashboard.status.hostGraceValue', { seconds: SERVER.hostStopGraceS }) },
 		{ label: t('dashboard.status.lastExit'), value: server.lastExitCode ?? '—', mono: true }
 	]);
 </script>
@@ -96,13 +95,6 @@
 		<Badge status="ok" icon={Share2}>{t('dashboard.status.distributedYes')}</Badge>
 	{:else}
 		<Badge status="neutral">{t('dashboard.status.distributedNo')}</Badge>
-	{/if}
-{/snippet}
-
-{#snippet hostGrace()}
-	<span>{t('dashboard.status.hostGraceValue', { seconds: SERVER.hostStopGraceS, source: 'stop_grace_period' })}</span>
-	{#if graceTooShort}
-		<Tooltip text={t('dashboard.status.hostGraceWarn')}><Badge status="warn">{t('common.status.warn')}</Badge></Tooltip>
 	{/if}
 {/snippet}
 

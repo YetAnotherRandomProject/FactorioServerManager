@@ -4,6 +4,7 @@
 -->
 <script lang="ts">
 	import { History, RotateCcw, UserRound } from '@lucide/svelte';
+	import { mode } from '#lib/api/mode.ts';
 	import { clock } from '#lib/clock.svelte.ts';
 	import { formatDate, formatRelative, t } from '#lib/i18n/index.ts';
 	import type { Pack } from '#lib/mock/types.ts';
@@ -37,23 +38,25 @@
 						{#if published === rev.revision}<Badge status="ok" dot>{tm('revisions.published')}</Badge>{/if}
 						{#if rev.restoredFrom}<Badge status="neutral" icon={RotateCcw}>{tm('revisions.restoredFrom', { revision: rev.restoredFrom })}</Badge>{/if}
 						<span class="spacer"></span>
+					{#if rev.at}
 						<Tooltip text={formatDate(rev.at, 'long')}><span class="dim small">{formatRelative(rev.at, clock.now)}</span></Tooltip>
 						<span class="dim small account"><UserRound size={12} aria-hidden="true" />{rev.account}</span>
+					{/if}
 						{#if canEdit && rev.revision !== pack.revision}
 							<Button size="sm" icon={RotateCcw} onclick={() => onrestore(rev.revision)}>{t('common.actions.restore')}</Button>
 						{/if}
 					</div>
-					<p class="comment" class:dim={!rev.comment}>{rev.comment || tm('revisions.noComment')}</p>
+					{#if rev.comment || !mode.live}<p class="comment" class:dim={!rev.comment}>{rev.comment || tm('revisions.noComment')}</p>{/if}
 					{#if rev.changes.length}
 						<Diff items={rev.changes.map(toDiffItem)} maxHeight="180px" />
 					{:else}
-						<p class="dim small">{tm('revisions.noDetail')}</p>
+						<p class="dim small">{mode.live ? tm('revisions.oldest') : tm('revisions.noDetail')}</p>
 					{/if}
 				</li>
 			{/each}
 		</ol>
 		{#if oldest > 1}
-			<p class="dim small">{tm('revisions.older', { revision: oldest - 1 })}</p>
+			<p class="dim small">{mode.live ? tm('revisions.olderLive') : tm('revisions.older', { revision: oldest - 1 })}</p>
 		{/if}
 	{/if}
 </Panel>

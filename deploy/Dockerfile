@@ -19,7 +19,7 @@ RUN cargo build --release --locked -p fmm-server -p fmm-probe
 # trixie : glibc 2.41, requise par le headless arm64 2.1 (>= 2.38, voir tools/spike/RESULTS.md).
 FROM debian:trixie-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates xz-utils tini \
+    && apt-get install -y --no-install-recommends ca-certificates xz-utils tini openssh-client \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 845 --home-dir /data --shell /usr/sbin/nologin factorio \
     && mkdir -p /data && chown factorio:factorio /data
@@ -31,6 +31,6 @@ ENV FMM_DATA=/data FMM_WEB=/opt/fmm/web FMM_LISTEN=0.0.0.0:8080
 USER factorio
 VOLUME /data
 EXPOSE 8080/tcp 34197/udp
-# tini relaie SIGTERM : le manager arrête la partie proprement (sauvegarde) avant de quitter.
+# tini relaie SIGTERM : la partie a FMM_STOP_GRACE secondes (5) pour sauvegarder, puis tout s'arrête.
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/fmm-server"]

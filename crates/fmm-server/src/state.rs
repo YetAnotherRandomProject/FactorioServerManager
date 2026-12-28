@@ -22,6 +22,8 @@ pub struct Config {
     /// Sonde native chargée dans le headless x86_64 (`LD_PRELOAD`) pour relayer les events du
     /// jeu ; `None` si la bibliothèque est absente ou si `FMM_PROBE=off`.
     pub probe: Option<PathBuf>,
+    /// Temps laissé à la partie pour sauvegarder quand le manager reçoit SIGTERM (`docker stop`).
+    pub stop_grace: std::time::Duration,
 }
 
 impl Config {
@@ -34,6 +36,7 @@ impl Config {
             probe: (var("FMM_PROBE").as_deref() != Some("off"))
                 .then(|| var("FMM_PROBE_LIB").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/usr/local/lib/fmm/libfmm_probe.so")))
                 .filter(|p| p.is_file()),
+            stop_grace: std::time::Duration::from_secs(var("FMM_STOP_GRACE").and_then(|v| v.parse().ok()).unwrap_or(5)),
         }
     }
 
@@ -146,6 +149,12 @@ pub struct Settings {
     pub shutdown: Shutdown,
     /// Planification appliquée aux nouvelles saves (import, nouvelle partie).
     pub schedule_defaults: ScheduleDefaults,
+    /// Passage de la partie en cours sur une nouvelle version du jeu : dès que le serveur est
+    /// vide, ou seulement quand un admin la lance (défaut).
+    pub switch_when_empty: bool,
+    pub alerts: crate::alerts::AlertSettings,
+    /// Copies des saves hors du serveur.
+    pub remote: crate::remote::RemoteSettings,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -170,12 +179,21 @@ pub struct Discord {
 
 impl Default for Discord {
     fn default() -> Self {
-        let events = ["start", "stop", "crash", "backup_failed", "migration_done", "headless"]
+        let events = ["start", "stop", "crash", "backup_failed", "migration_done", "headless", "ups_low", "disk_low", "upgrade_blocked", "remote_failed"]
             .iter()
             .map(|e| (e.to_string(), true))
             .chain(["players", "backup_ok", "updates", "mod_vanished"].iter().map(|e| (e.to_string(), false)))
             .collect();
         Discord { url: String::new(), locale: "fr".into(), events, last_test: None, updated_at: None, updated_by: None }
+    }
+}
+
+impl Discord {
+    /// Événements activés ou non, avec le choix par défaut de ceux ajoutés depuis l'enregistrement.
+    pub fn all_events(&self) -> BTreeMap<String, bool> {
+        let mut all = Discord::default().events;
+        all.extend(self.events.clone());
+        all
     }
 }
 
@@ -264,6 +282,9 @@ pub struct SaveMod {
     /// Ajouté par l'admin (absent de l'en-tête de la save).
     #[serde(default)]
     pub added: bool,
+    /// Épinglé à la main : ses mises à jour sont proposées à part, jamais cochées d'office.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 fn yes() -> bool {
@@ -303,6 +324,15 @@ pub struct SaveRec {
     /// ses propres valeurs, `mod-settings.dat` ne compte qu'à la création de la carte).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pending_runtime: BTreeMap<String, serde_json::Value>,
+    /// Nouvelle version du jeu refusée : les mods de la save ne s'y chargent pas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade_blocked: Option<crate::upgrade::Blocked>,
+    /// Version acceptée par un admin malgré un test en échec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upgrade_accepted: Option<String>,
+    /// La carte n'est redessinée que page ouverte, ou à la demande.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub map_manual: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -363,6 +393,8 @@ pub fn branch_of(version: &str) -> String {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Db {
+    /// Figeage involontaire des parties créées par l'interface déjà retiré.
+    pub created_saves_unfrozen: bool,
     pub accounts: Vec<Account>,
     pub settings: Settings,
     pub saves: Vec<SaveRec>,
@@ -375,6 +407,25 @@ pub struct Db {
     pub lists: PlayerLists,
     /// Plugins installés (voir docs/PLUGINS.md).
     pub plugins: BTreeMap<String, crate::plugins::PluginRec>,
+    /// Incompatibilités non déclarées, découvertes par les tests de chargement.
+    pub found_incompatibilities: Vec<FoundIncompatibility>,
+}
+
+/// Deux mods qui ne se chargent pas ensemble, dans les versions testées.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FoundIncompatibility {
+    pub a: String,
+    pub a_version: String,
+    pub b: String,
+    pub b_version: String,
+    #[serde(default)]
+    pub at: u64,
+}
+
+impl FoundIncompatibility {
+    pub fn same_pair(&self, o: &FoundIncompatibility) -> bool {
+        (self.a == o.a && self.b == o.b) || (self.a == o.b && self.b == o.a)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -407,6 +458,40 @@ pub struct PlayerRec {
     /// Début de la session en cours.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub joined_at: Option<u64>,
+    pub deaths: u32,
+    /// Morts par cause (prototype responsable, « ? » si le jeu ne la donne pas).
+    pub causes: BTreeMap<String, u32>,
+    /// Dernières sessions terminées, de la plus ancienne à la plus récente.
+    pub recent: Vec<PlaySession>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PlaySession {
+    pub start: u64,
+    pub end: u64,
+    pub save: String,
+}
+
+impl PlayerRec {
+    /// Termine la session en cours.
+    pub fn leave(&mut self, t: u64, save: &str) {
+        let Some(start) = self.joined_at.take() else { return };
+        self.playtime += t.saturating_sub(start);
+        self.last_seen = t;
+        self.recent.push(PlaySession { start, end: t.max(start), save: save.into() });
+        let extra = self.recent.len().saturating_sub(50);
+        self.recent.drain(..extra);
+    }
+
+    pub fn died(&mut self, cause: Option<&str>) {
+        self.deaths += 1;
+        let cause = cause.unwrap_or("?");
+        // Nombre de causes borné : les mods peuvent en créer sans limite.
+        if self.causes.len() < 100 || self.causes.contains_key(cause) {
+            *self.causes.entry(cause.into()).or_default() += 1;
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -451,6 +536,21 @@ pub struct Inner {
 pub type App = Arc<Inner>;
 
 /// Charge l'état depuis le dossier de données (le crée au besoin).
+impl Db {
+    /// Les parties créées depuis l'interface étaient figées sur leur version de création, sans que
+    /// rien ne le montre : elles ne recevaient aucune mise à jour du jeu. Fait une seule fois.
+    fn unfreeze_created_saves(&mut self) {
+        if std::mem::replace(&mut self.created_saves_unfrozen, true) {
+            return;
+        }
+        for s in &mut self.saves {
+            if let Some(v) = s.headless_version.take() {
+                tracing::info!("save {} : n'est plus figée sur Factorio {v}, suit les mises à jour de sa branche", s.name);
+            }
+        }
+    }
+}
+
 pub fn load(cfg: Config) -> Result<App> {
     {
         for d in [cfg.data.clone(), cfg.saves_dir(), cfg.mods_dir(), cfg.headless_dir(), cfg.cache_dir()] {
@@ -468,6 +568,7 @@ pub fn load(cfg: Config) -> Result<App> {
                 tracing::warn!("save {} : recycler réactivé (requis par les DLC actifs)", s.name);
             }
         }
+        db.unfreeze_created_saves();
         let setup_token = if db.accounts.is_empty() {
             let t = crate::auth::random_token(12);
             tracing::warn!("Aucun compte : ouvrez l'interface web et créez le compte propriétaire avec le jeton de setup {t}");

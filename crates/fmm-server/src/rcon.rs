@@ -34,28 +34,46 @@ async fn recv(s: &mut TcpStream) -> Result<(i32, String)> {
     Ok((id, body))
 }
 
-/// Envoie une commande et renvoie la réponse.
+/// Liaison authentifiée, réutilisable pour plusieurs commandes.
+pub struct Session(TcpStream);
+
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+impl Session {
+    pub async fn open(port: u16, password: &str) -> Result<Session> {
+        let run = async {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).await?;
+            send(&mut s, 1, AUTH, password).await?;
+            // Le serveur peut envoyer une réponse vide avant le résultat d'authentification.
+            loop {
+                let (id, _) = recv(&mut s).await?;
+                if id == -1 {
+                    bail!("authentification RCON refusée");
+                }
+                if id == 1 {
+                    return Ok(Session(s));
+                }
+            }
+        };
+        tokio::time::timeout(TIMEOUT, run).await.unwrap_or_else(|_| bail!("RCON : pas de réponse"))
+    }
+
+    /// Envoie une commande et renvoie la réponse. Après une erreur, la liaison est à jeter.
+    pub async fn exec(&mut self, command: &str) -> Result<String> {
+        let run = async {
+            send(&mut self.0, 2, EXEC, command).await?;
+            loop {
+                let (id, body) = recv(&mut self.0).await?;
+                if id == 2 {
+                    return Ok(body);
+                }
+            }
+        };
+        tokio::time::timeout(TIMEOUT, run).await.unwrap_or_else(|_| bail!("RCON : pas de réponse"))
+    }
+}
+
+/// Envoie une commande sur une liaison ouverte pour l'occasion.
 pub async fn exec(port: u16, password: &str, command: &str) -> Result<String> {
-    let run = async {
-        let mut s = TcpStream::connect(("127.0.0.1", port)).await?;
-        send(&mut s, 1, AUTH, password).await?;
-        // Le serveur peut envoyer une réponse vide avant le résultat d'authentification.
-        loop {
-            let (id, _) = recv(&mut s).await?;
-            if id == -1 {
-                bail!("authentification RCON refusée");
-            }
-            if id == 1 {
-                break;
-            }
-        }
-        send(&mut s, 2, EXEC, command).await?;
-        loop {
-            let (id, body) = recv(&mut s).await?;
-            if id == 2 {
-                return Ok(body);
-            }
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(30), run).await.unwrap_or_else(|_| bail!("RCON : pas de réponse"))
+    Session::open(port, password).await?.exec(command).await
 }

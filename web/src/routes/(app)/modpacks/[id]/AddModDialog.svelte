@@ -3,12 +3,14 @@
 	serveur et le portail (si les identifiants du portail sont configurés), puis choix de la
 	version parmi celles compatibles avec la branche du pack. Par défaut : la dernière version
 	publiée sur le portail (sinon la plus récente du dépôt). Cas « mod introuvable » représenté.
+	Les dépendances obligatoires sont ajoutées avec le mod, les optionnelles sont proposées, et les
+	conflits sont montrés avant l'ajout.
 -->
 <script lang="ts">
 	import { Download, Globe, HardDrive, PackagePlus, Search, Settings, ShieldAlert } from '@lucide/svelte';
 	import { untrack } from 'svelte';
 	import { clock } from '#lib/clock.svelte.ts';
-	import { formatBytes, formatRelative, shortHash, t } from '#lib/i18n/index.ts';
+	import { formatBytes, formatRelative, t } from '#lib/i18n/index.ts';
 	import {
 		availableVersions,
 		changelogBetween,
@@ -20,22 +22,25 @@
 		type ModSearchResult,
 		type VersionOption
 	} from '#lib/mock/modpacks-majs.ts';
+	import type { CheckChange, CheckPlan } from '#lib/mock/modcheck.ts';
 	import { mode } from '#lib/api/mode.ts';
 	import { latency } from '#lib/mock/util.ts';
-	import { Alert, Badge, Button, EmptyState, KeyValue, Modal, Select, Spinner, TextInput } from '#lib/ui/index.ts';
+	import { Alert, Badge, Button, Checkbox, EmptyState, KeyValue, Modal, Select, Spinner, TextInput } from '#lib/ui/index.ts';
 	import type { KeyValueItem, SelectOption } from '#lib/ui/types.ts';
 	import Changelog from '../Changelog.svelte';
 	import { PORTAL_STATUS, tm } from '../labels.ts';
 	import { packs } from '../packs.svelte.ts';
+	import IssueList from './IssueList.svelte';
 
 	interface Props {
 		open?: boolean;
 		packId: string;
 		branch: string;
-		onpick: (option: VersionOption) => void;
+		/** `changes` : le mod et tout ce qu'il faut avec lui. */
+		onadd: (name: string, version: string, changes: CheckChange[]) => void;
 	}
 
-	let { open = $bindable(false), packId, branch, onpick }: Props = $props();
+	let { open = $bindable(false), packId, branch, onadd }: Props = $props();
 
 	let query = $state('');
 	let searching = $state(false);
@@ -93,6 +98,56 @@
 		versionKey = defaultVersion(list)?.key;
 	}
 
+	/* Conséquences de l'ajout : dépendances ajoutées avec le mod et problèmes créés. */
+	let plan = $state<CheckPlan | null>(null);
+	let planning = $state(false);
+	let planFailed = $state(false);
+	let optional = $state<Record<string, boolean>>({});
+	let planId = 0;
+	const target = $derived(open && choice && obtainable ? `${choice.name}@${choice.version}` : null);
+
+	$effect(() => {
+		if (target) untrack(() => (optional = {}));
+	});
+
+	$effect(() => {
+		const run = ++planId;
+		if (!target) {
+			plan = null;
+			planning = false;
+			return;
+		}
+		const wanted = Object.keys(optional).filter((n) => optional[n]);
+		const add = { name: target.slice(0, target.lastIndexOf('@')), version: target.slice(target.lastIndexOf('@') + 1) };
+		planning = true;
+		untrack(() => packs.check(packId, packs.draftOf(packId), { add, optional: wanted }))
+			.then(
+				(p) => {
+					if (run !== planId) return;
+					plan = p;
+					planFailed = false;
+				},
+				() => {
+					if (run !== planId) return;
+					plan = null;
+					planFailed = true;
+				}
+			)
+			.finally(() => {
+				if (run === planId) planning = false;
+			});
+	});
+
+	const extra = $derived(plan?.changes.filter((c) => c.name !== picked) ?? []);
+	const created = $derived(plan?.issues.filter((i) => i.is_new) ?? []);
+
+	function describe(c: CheckChange): string {
+		const before = packs.draftOf(packId).find((m) => m.name === c.name);
+		if (!before) return `${c.name} ${c.version}`;
+		if (before.version !== c.version) return `${c.name} ${before.version} → ${c.version}`;
+		return tm('add.reenabled', { name: c.name });
+	}
+
 	function where(v: VersionOption): string {
 		if (v.origin === 'patched') return tm('version.offPortal');
 		if (v.inRepository) return tm('version.inRepository');
@@ -114,17 +169,22 @@
 			{ label: tm('detail.modInfo.factorio'), value: choice.factorioVersion, mono: true },
 			{ label: tm('version.released'), value: formatRelative(choice.releasedAt, clock.now) },
 			{ label: tm('version.where'), snippet: whereValue },
-			{ label: tm('detail.mods.portal'), snippet: portalValue },
-			{ label: t('common.fields.sha1'), value: shortHash(choice.sha1), mono: true },
-			{ label: t('common.fields.size'), value: formatBytes(choice.size) },
-			{ label: t('common.fields.license'), value: info?.licenseTitle ?? '—' }
+			// Le serveur ne connaît ni la taille ni la licence avant d'avoir le zip.
+			...(mode.live
+				? []
+				: [
+						{ label: tm('detail.mods.portal'), snippet: portalValue },
+						{ label: t('common.fields.size'), value: formatBytes(choice.size) },
+						{ label: t('common.fields.license'), value: info?.licenseTitle ?? '—' }
+					])
 		];
 	});
 
 	function add() {
-		if (!choice || !obtainable) return;
+		if (!choice || !obtainable || planning) return;
 		open = false;
-		onpick(choice);
+		// Analyse indisponible : le mod seul, le panneau Problèmes prendra le relais.
+		onadd(choice.name, choice.version, plan?.changes.length ? plan.changes : [{ name: choice.name, version: choice.version, enabled: true }]);
 	}
 </script>
 
@@ -217,6 +277,27 @@
 					/>
 					{#if hidden}<p class="dim small">{tm('add.hiddenVersions', { count: hidden, branch })}</p>{/if}
 					{#if choice}
+						{#if planning && !plan}
+							<p class="dim small"><Spinner size={12} label={tm('problems.checking')} /> {tm('add.planning')}</p>
+						{:else if planFailed}
+							<Alert kind="warn" compact>{tm('add.planFailed')}</Alert>
+						{:else if plan}
+							{#if extra.length}
+								<Alert kind="info" compact title={tm('add.withDeps', { count: extra.length })}>{extra.map(describe).join(', ')}</Alert>
+							{/if}
+							{#if created.length}
+								<Alert kind="error" compact title={tm('add.conflictTitle', { count: created.length })}>{tm('add.conflictText')}</Alert>
+								<IssueList pack={undefined} issues={created} canEdit={false} />
+							{/if}
+							{#if plan.optional.length}
+								<div class="optional">
+									<h4>{tm('add.optionalTitle')}</h4>
+									{#each plan.optional as o (o.name)}
+										<Checkbox checked={!!optional[o.name]} label={`${o.name} ${o.version}${o.recommended ? ` · ${tm('add.recommended')}` : ''}`} onchange={(v) => (optional[o.name] = v)} />
+									{/each}
+								</div>
+							{/if}
+						{/if}
 						<KeyValue items={facts} labelWidth="38%" />
 						{#if !obtainable}
 							<Alert kind="error" compact>{tm('version.warn.unobtainable', { version: choice.version })}</Alert>
@@ -240,8 +321,8 @@
 	</div>
 	{#snippet footer()}
 		<Button onclick={() => (open = false)}>{t('common.actions.cancel')}</Button>
-		<Button variant="primary" icon={PackagePlus} disabled={!choice || !obtainable} onclick={add}>
-			{choice ? tm('version.add', { version: choice.version }) : tm('add.title')}
+		<Button variant="primary" icon={PackagePlus} disabled={!choice || !obtainable || planning} onclick={add}>
+			{!choice ? tm('add.title') : created.length ? tm('add.anyway') : extra.length ? tm('add.addWithDeps', { count: extra.length }) : tm('version.add', { version: choice.version })}
 		</Button>
 	{/snippet}
 </Modal>
@@ -339,6 +420,12 @@
 
 	.small {
 		font-size: var(--fs-xs);
+	}
+
+	.optional {
+		display: flex;
+		flex-direction: column;
+		gap: var(--sp-1);
 	}
 
 	h4 {

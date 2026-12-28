@@ -3,6 +3,7 @@
 	import { goto } from '$app/navigation';
 	import { onMount } from 'svelte';
 	import { KeyRound, LogIn, User } from '@lucide/svelte';
+	import { mode } from '#lib/api/mode.ts';
 	import { t } from '#lib/i18n/index.ts';
 	import { SERVER } from '#lib/mock/core.ts';
 	import { session } from '#lib/mock/session.svelte.ts';
@@ -75,7 +76,7 @@
 	{/snippet}
 </Panel>
 
-<Alert kind="info" title={t('auth.login.demoTitle')} compact>{t('auth.login.demoHint')}</Alert>
+{#if !mode.live}<Alert kind="info" title={t('auth.login.demoTitle')} compact>{t('auth.login.demoHint')}</Alert>{/if}
 
 <style>
 	.fine {

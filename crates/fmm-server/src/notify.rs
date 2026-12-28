@@ -28,7 +28,8 @@ pub fn masked(url: &str) -> Option<String> {
 
 fn color(event: &str) -> u32 {
     match event {
-        "crash" | "backup_failed" => 0xe5484d,
+        "crash" | "backup_failed" | "remote_failed" | "disk_low" => 0xe5484d,
+        "ups_low" | "upgrade_blocked" => 0xf5a623,
         "stop" => 0x8b8d98,
         "players" | "backup_ok" => 0x3e63dd,
         _ => 0x30a46c,
@@ -57,6 +58,14 @@ fn template(locale: &str, event: &str) -> (&'static str, &'static str) {
         ("migration_done", false) => ("Migration done", "“{save}” moved to {version}."),
         ("headless", true) => ("Nouveau headless", "Factorio {version} est installé."),
         ("headless", false) => ("New headless", "Factorio {version} is installed."),
+        ("ups_low", true) => ("Partie ralentie", "« {save} » tourne à {ups} UPS depuis {minutes} min."),
+        ("ups_low", false) => ("Slow game", "“{save}” has been running at {ups} UPS for {minutes} min."),
+        ("disk_low", true) => ("Disque presque plein", "Il reste {free} Gio ({percent} %)."),
+        ("disk_low", false) => ("Disk almost full", "{free} GiB left ({percent}%)."),
+        ("upgrade_blocked", true) => ("Mise à jour du jeu refusée", "Les mods de « {save} » ne se chargent pas avec Factorio {version} : la partie reste en {from}. {detail}"),
+        ("upgrade_blocked", false) => ("Game update refused", "The mods of “{save}” do not load with Factorio {version}: the game stays on {from}. {detail}"),
+        ("remote_failed", true) => ("Copie externe en échec", "« {save} » : {detail}"),
+        ("remote_failed", false) => ("Off-server copy failed", "“{save}”: {detail}"),
         (_, true) => ("Notification", "{detail}"),
         (_, false) => ("Notification", "{detail}"),
     }
@@ -90,12 +99,14 @@ pub fn send(app: &App, event: &str, vars: &[(&str, &str)]) {
     // Les arrivées et départs sont publiés à part (manager.player_joined / player_left).
     if event != "players" && event != "test" {
         let data: serde_json::Map<String, serde_json::Value> = vars.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
-        crate::plugins::emit(app, &format!("manager.{event}"), serde_json::Value::Object(data));
+        let data = serde_json::Value::Object(data);
+        crate::feed::push(app, event, data.clone());
+        crate::plugins::emit(app, &format!("manager.{event}"), data);
     }
     let (url, locale, on, server) = {
         let db = app.db();
         let d = &db.settings.discord;
-        (d.url.clone(), d.locale.clone(), d.events.get(event).copied().unwrap_or(false), db.settings.game.name.clone())
+        (d.url.clone(), d.locale.clone(), d.all_events().get(event).copied().unwrap_or(false), db.settings.game.name.clone())
     };
     if url.is_empty() || !on {
         return;

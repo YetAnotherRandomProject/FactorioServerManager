@@ -152,9 +152,11 @@ export const CHANGELOGS: Map<string, ChangelogLine[]> = (() => {
 
 /**
  * Branchement sur un vrai serveur : `track` lit un compteur réactif (les écrans se recalculent
- * quand des données du portail arrivent), `search` et `versions` lancent les requêtes.
+ * quand des données du portail arrivent), `search` et `versions` lancent les requêtes. `real` : le
+ * serveur désigne un zip par nom et version (pas de SHA1 avant son téléchargement) et refuse un
+ * mod prévu pour une autre branche.
  */
-export const portalHooks: { track?: () => void; search?: (query: string, branch: string) => void; versions?: (name: string) => void } = {};
+export const portalHooks: { track?: () => void; search?: (query: string, branch: string) => void; versions?: (name: string) => void; real?: boolean } = {};
 
 /** SHA1 du zip du portail pour une version (même formule que `core.ts`). */
 export function portalSha1(name: string, version: string): string {
@@ -221,6 +223,7 @@ export function versionsOf(name: string, extraFiles: readonly ModFile[] = []): V
 export function isCompatible(factorioVersion: string, branch: string): boolean {
 	const [fa, fb] = factorioVersion.split('.').map((n) => Number.parseInt(n, 10) || 0);
 	const [ba, bb] = branch.split('.').map((n) => Number.parseInt(n, 10) || 0);
+	if (portalHooks.real) return (fa === ba && fb === bb) || (ba === 1 && bb === 0 && fa === 0 && fb === 18);
 	return fa === ba && fb <= bb;
 }
 
@@ -412,11 +415,16 @@ export interface DepIssue {
 	fix?: { name: string; version: string; sha1: string };
 }
 
+/** Dépendances déclarées par la version choisie d'un mod. */
+export function dependenciesOf(entry: PackMod, extraFiles: readonly ModFile[] = []): Dependency[] {
+	return depsOf(entry, extraFiles).map(parseDependency);
+}
+
 function depsOf(entry: PackMod, extraFiles: readonly ModFile[]): string[] {
 	return versionOption(entry.name, entry.version, entry.sha1, extraFiles)?.dependencies ?? modFile(entry.name)?.dependencies ?? [];
 }
 
-function evaluate(mods: readonly PackMod[], builtins: readonly BuiltinMod[], extraFiles: readonly ModFile[]): Omit<DepIssue, 'isNew'>[] {
+export function evaluate(mods: readonly PackMod[], builtins: readonly BuiltinMod[], extraFiles: readonly ModFile[]): Omit<DepIssue, 'isNew'>[] {
 	const issues: Omit<DepIssue, 'isNew'>[] = [];
 	const byName = new Map(mods.map((m) => [m.name, m]));
 	const dlc = new Set<string>(['base', ...builtins]);
@@ -458,10 +466,16 @@ export interface ModChange {
 
 export type ChangeKind = 'added' | 'removed' | 'changed' | 'same';
 
+/** Même zip : même version et, dans la maquette, même SHA1. */
+function sameFile(a: PackMod, b: PackMod): boolean {
+	return a.version === b.version && (portalHooks.real || a.sha1 === b.sha1);
+}
+
+/** L'épinglage n'est pas un changement : il est enregistré tout de suite et ne touche pas la partie. */
 export function changeKind(c: ModChange): ChangeKind {
 	if (!c.before && c.after) return 'added';
 	if (c.before && !c.after) return 'removed';
-	if (c.before && c.after && (c.before.version !== c.after.version || c.before.sha1 !== c.after.sha1 || c.before.enabled !== c.after.enabled || c.before.pinned !== c.after.pinned)) return 'changed';
+	if (c.before && c.after && (!sameFile(c.before, c.after) || c.before.enabled !== c.after.enabled)) return 'changed';
 	return 'same';
 }
 
@@ -641,7 +655,9 @@ export function buildRows(pack: Pack, draft: readonly PackMod[], saves: readonly
 	};
 	const rows = draft.map((entry) => {
 		const c = changes.get(entry.name);
-		return make(entry, pack.mods.find((m) => m.name === entry.name) ?? null, c ? changeKind(c) : 'same');
+		const base = pack.mods.find((m) => m.name === entry.name) ?? null;
+		// Zip téléchargé depuis la création du brouillon : son SHA1 est maintenant connu.
+		return make(base && sameFile(base, entry) ? { ...entry, sha1: base.sha1 } : entry, base, c ? changeKind(c) : 'same');
 	});
 	for (const m of removed) rows.push(make(m, m, 'removed'));
 	return rows;
@@ -746,7 +762,7 @@ export function computePreview(
 		const a = c.after;
 		const fileAfter = a?.sha1 ? fileFor(a.name, a.version, a.sha1, extraFiles) : undefined;
 		const fileBefore = b?.sha1 ? fileFor(b.name, b.version, b.sha1, extraFiles) : undefined;
-		const newFile = a && (!b || b.sha1 !== a.sha1);
+		const newFile = a && (!b || !sameFile(a, b));
 
 		if (a && (!b || b.version !== a.version)) {
 			// Un patch 1.2.65000 est comparé à sa version d'origine (1.2.3 → 1.2.4 est une montée).

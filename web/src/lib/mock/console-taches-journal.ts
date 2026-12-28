@@ -198,6 +198,12 @@ export function jobTrace(kind: JobKind, target: string | null = null): I18nMessa
 			return [common('buildingMods'), own('generatingMap'), common('readingHeader')];
 		case 'apply_changes':
 			return [own('checkingPreview'), own('preModsCopy'), common('buildingMods'), own('writingRevision')];
+		case 'test_mods':
+		case 'upgrade_test':
+		case 'bench':
+		case 'map':
+		case 'remote_copy':
+			return [common('buildingMods')];
 		case 'update_check':
 			return [own('queryPortal'), own('comparingVersions'), own('writingProposals')];
 		case 'nightly':

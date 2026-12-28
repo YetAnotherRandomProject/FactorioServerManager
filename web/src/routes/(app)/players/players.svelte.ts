@@ -50,6 +50,13 @@ function same(a: string, b: string): boolean {
 	return a.toLowerCase() === b.toLowerCase();
 }
 
+/** Maquette : morts fictives réparties entre quelques causes. */
+function demoDeaths(p: KnownPlayer, i: number): KnownPlayer {
+	const n = Math.round(p.sessions / 6);
+	const causes = Object.fromEntries(Object.entries({ 'medium-biter': n + (i % 3), locomotive: Math.round(n / 2), 'small-spitter': i % 4 }).filter(([, c]) => c > 0));
+	return { ...p, causes, deaths: Object.values(causes).reduce((a, b) => a + b, 0) };
+}
+
 class PlayersStore {
 	entries = $state<PlayerListEntry[]>(structuredClone(PLAYER_LISTS) as PlayerListEntry[]);
 	/** Réglage `use_server_whitelist` (pris en compte au prochain démarrage). */
@@ -58,7 +65,7 @@ class PlayersStore {
 	#atStart = $state(SERVER.whitelistEnabled);
 	#startRef = $state<number | null>(server.startedAt);
 	sessions = $state<PlayerSession[]>(structuredClone(PLAYER_SESSIONS) as PlayerSession[]);
-	known = $state<KnownPlayer[]>(structuredClone(KNOWN_PLAYERS) as KnownPlayer[]);
+	known = $state<KnownPlayer[]>(KNOWN_PLAYERS.map((p, i) => demoDeaths(p, i)));
 
 	list(kind: PlayerListKind): PlayerListEntry[] {
 		return this.entries.filter((e) => e.kind === kind);

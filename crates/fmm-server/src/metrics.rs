@@ -23,6 +23,9 @@ pub struct Sample {
     pub cpu_game: f32,
     pub ram: u64,
     pub players: u32,
+    /// UPS moyens de la partie (0 : en pause) ; rien si elle ne tourne pas ou sans sonde.
+    #[serde(default)]
+    pub ups: Option<f32>,
     pub disk_free: u64,
 }
 
@@ -40,14 +43,15 @@ fn host_cpu() -> Option<(u64, u64)> {
     Some((f.iter().take(8).sum(), idle))
 }
 
-fn disk_free(path: &std::path::Path) -> u64 {
+/// Place libre et taille du disque.
+fn disk(path: &std::path::Path) -> (u64, u64) {
     use std::os::unix::ffi::OsStrExt;
-    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return 0 };
+    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return (0, 0) };
     let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
-        return 0;
+        return (0, 0);
     }
-    s.f_bavail as u64 * s.f_frsize as u64
+    (s.f_bavail as u64 * s.f_frsize as u64, s.f_blocks as u64 * s.f_frsize as u64)
 }
 
 pub fn spawn(app: App) {
@@ -79,14 +83,17 @@ pub fn spawn(app: App) {
                 _ => 0.0,
             };
             prev_game = stats.as_ref().map(|(pid, (c, _))| (*pid, *c));
+            let (disk_free, disk_total) = disk(&app.cfg.data);
             let sample = Sample {
                 at: now(),
                 cpu: cpu.clamp(0.0, 100.0),
                 cpu_game: cpu_game.clamp(0.0, 100.0),
                 ram: stats.map(|(_, (_, rss))| rss).unwrap_or(0),
                 players: app.game.state().players.len() as u32,
-                disk_free: disk_free(&app.cfg.data),
+                ups: app.game.take_ups(),
+                disk_free,
             };
+            crate::alerts::sample(&app, sample.ups, disk_free, disk_total);
             let snapshot = {
                 let mut h = HISTORY.lock().unwrap();
                 h.push_back(sample);
@@ -120,26 +127,37 @@ pub fn history(range: &str) -> Vec<Sample> {
 }
 
 fn aggregate(samples: &[Sample], from: u64, bucket: u64) -> Vec<Sample> {
-    let mut out: Vec<(Sample, u32)> = Vec::new();
+    // Tranche, nombre de mesures, nombre de mesures d'UPS hors pause.
+    let mut out: Vec<(Sample, u32, u32)> = Vec::new();
     for s in samples.iter().filter(|s| s.at >= from) {
         let start = s.at - s.at % bucket;
         match out.last_mut() {
-            Some((acc, k)) if acc.at == start => {
+            Some((acc, k, ups)) if acc.at == start => {
                 acc.cpu += s.cpu;
                 acc.cpu_game += s.cpu_game;
                 acc.ram += s.ram;
                 acc.players = acc.players.max(s.players);
+                // Les minutes en pause ne font pas baisser la moyenne des minutes jouées.
+                let played = |u: Option<f32>| u.is_some_and(|u| u > 0.0);
+                if played(s.ups) {
+                    let sum = if *ups > 0 { acc.ups.unwrap_or(0.0) } else { 0.0 };
+                    acc.ups = Some(sum + s.ups.unwrap_or(0.0));
+                    *ups += 1;
+                } else {
+                    acc.ups = acc.ups.or(s.ups);
+                }
                 acc.disk_free = s.disk_free;
                 *k += 1;
             }
-            _ => out.push((Sample { at: start, ..s.clone() }, 1)),
+            _ => out.push((Sample { at: start, ..s.clone() }, 1, s.ups.is_some_and(|u| u > 0.0) as u32)),
         }
     }
     out.into_iter()
-        .map(|(mut s, k)| {
+        .map(|(mut s, k, ups)| {
             s.cpu /= k as f32;
             s.cpu_game /= k as f32;
             s.ram /= k as u64;
+            s.ups = s.ups.map(|u| u / ups.max(1) as f32);
             s
         })
         .collect()
@@ -151,7 +169,7 @@ mod tests {
 
     #[test]
     fn aggregates_by_bucket() {
-        let s = |at, cpu: f32, players| Sample { at, cpu, cpu_game: cpu / 2.0, ram: 100, players, disk_free: at };
+        let s = |at, cpu: f32, players| Sample { at, cpu, cpu_game: cpu / 2.0, ram: 100, players, ups: None, disk_free: at };
         let out = aggregate(&[s(1000, 10.0, 1), s(1100, 30.0, 3), s(1300, 50.0, 0), s(2000, 1.0, 0)], 1050, 300);
         // 1000 est avant le début ; 1100 seul dans [900, 1200) ; 1300 dans [1200, 1500) ; 2000 dans [1800, 2100).
         assert_eq!(out.len(), 3);
@@ -160,5 +178,10 @@ mod tests {
         let out = aggregate(&[s(1200, 10.0, 1), s(1260, 30.0, 4)], 0, 300);
         assert_eq!(out.len(), 1);
         assert_eq!((out[0].cpu, out[0].cpu_game, out[0].players, out[0].disk_free), (20.0, 10.0, 4, 1260));
+        assert_eq!(out[0].ups, None);
+        // Moyenne des minutes jouées ; 0 si la partie est restée en pause.
+        let u = |at, ups| Sample { ups, ..s(at, 0.0, 0) };
+        assert_eq!(aggregate(&[u(0, Some(0.0)), u(60, Some(60.0)), u(120, None), u(180, Some(40.0))], 0, 300)[0].ups, Some(50.0));
+        assert_eq!(aggregate(&[u(0, None), u(60, Some(0.0))], 0, 300)[0].ups, Some(0.0));
     }
 }

@@ -28,6 +28,7 @@
 	import { formatBytes, formatDate, formatRelative, t } from '#lib/i18n/index.ts';
 	import ServerControlDialog from '#lib/layout/ServerControlDialog.svelte';
 	import { server } from '#lib/mock/instance.svelte.ts';
+	import { type CheckChange, type CheckPlan, listKey } from '#lib/mock/modcheck.ts';
 	import { fileFor, snapshotAt, type VersionOption } from '#lib/mock/modpacks-majs.ts';
 	import { session } from '#lib/mock/session.svelte.ts';
 	import {
@@ -57,6 +58,7 @@
 	import ModDetail from './ModDetail.svelte';
 	import ModsPanel from './ModsPanel.svelte';
 	import PreviewDialog from './PreviewDialog.svelte';
+	import ProblemsPanel from './ProblemsPanel.svelte';
 	import RevisionsPanel from './RevisionsPanel.svelte';
 	import VersionDialog from './VersionDialog.svelte';
 
@@ -107,10 +109,54 @@
 		});
 	});
 
+	/* Problèmes du brouillon, recalculés à chaque changement de la liste ou des DLC des saves. */
+	let plan = $state<CheckPlan | null>(null);
+	let checking = $state(false);
+	let checkFailed = $state(false);
+	let checkId = 0;
+	const checkKey = $derived(
+		pack
+			? JSON.stringify([pack.id, packs.checkTick, listKey(packs.draftOf(pack.id)), listKey(pack.mods), packs.savesOf(pack.id).map((s) => [s.gameVersion, s.builtins]), pack.mods.filter((m) => m.pinned).map((m) => m.name)])
+			: null
+	);
+	$effect(() => {
+		if (!checkKey) return;
+		const run = ++checkId;
+		const packId = id;
+		checking = true;
+		const timer = setTimeout(async () => {
+			try {
+				const result = await packs.check(packId, untrack(() => packs.draftOf(packId)));
+				if (run !== checkId) return;
+				plan = result;
+				checkFailed = false;
+			} catch {
+				if (run !== checkId) return;
+				plan = null;
+				checkFailed = true;
+			}
+			checking = false;
+		}, 150);
+		return () => clearTimeout(timer);
+	});
+
+	/* Restauration refermée sans l'appliquer : le brouillon ne garde pas l'ancien état. */
+	$effect(() => {
+		if (previewOpen || restoredFrom === null) return;
+		untrack(() => packs.discardDraft(id));
+		restoredFrom = null;
+	});
+
+	/* Historique : relu quand la liste enregistrée change, même si un autre admin en est l'auteur. */
+	const savedKey = $derived(pack ? `${pack.id}|${listKey(pack.mods)}` : null);
+	$effect(() => {
+		if (savedKey) void untrack(() => packs.loadHistory(id)).catch(() => undefined);
+	});
+
 	const rows = $derived(pack ? packs.rows(pack.id) : []);
 	const saves = $derived(pack ? packs.savesOf(pack.id) : []);
 	const revisions = $derived(pack ? packs.revisionsOf(pack.id) : []);
-	const proposals = $derived(pack ? packs.openProposals(pack.id) : []);
+	const proposals = $derived(pack ? packs.openProposals(pack.id).filter((p) => !packs.isPinned(p.packId, p.name)) : []);
 	const published = $derived(pack ? packs.publishedRevision(pack.id) : null);
 	const live = $derived(pack ? packs.isLive(pack.id) : false);
 	const selectedRow = $derived(rows.find((r) => r.name === selectedMod));
@@ -118,7 +164,7 @@
 	const dirty = $derived(pack ? packs.isDirty(pack.id) : false);
 
 	const enabledRows = $derived(rows.filter((r) => r.change !== 'removed' && r.entry.enabled));
-	const unresolved = $derived(rows.filter((r) => r.source === 'missing' && r.change !== 'removed'));
+	const unresolved = $derived(rows.filter((r) => r.source === 'missing' && r.change === 'same' && r.entry.enabled));
 	const toAck = $derived(rows.filter((r) => r.restrictive && !r.licenseAck && r.entry.enabled && r.change !== 'removed'));
 	const vanished = $derived(rows.filter((r) => (r.portalStatus === 'mod_deleted' || r.portalStatus === 'version_deleted') && r.entry.enabled));
 	const size = $derived(
@@ -177,6 +223,15 @@
 		);
 		selectedMod = option.name;
 		toast.info(exists ? tm('detail.draftChanged', { name: option.name, version: option.version }) : tm('detail.draftAdded', { name: option.name, version: option.version }));
+	}
+
+	/** Ajout d'un mod avec ses dépendances. */
+	function addMods(name: string, version: string, changes: CheckChange[]) {
+		if (!pack) return;
+		packs.applyChanges(pack.id, changes);
+		selectedMod = null;
+		const others = changes.length - 1;
+		toast.info(others > 0 ? tm('detail.draftAddedDeps', { name, version, count: others }) : tm('detail.draftAdded', { name, version }));
 	}
 
 	function openPreview() {
@@ -356,6 +411,20 @@
 			</Alert>
 		{/if}
 
+		<Tabs {tabs} bind:active={tab} label={tm('detail.tabs.label')} />
+
+		{#if tab === 'mods'}
+			<ProblemsPanel {pack} {canEdit} {plan} {checking} failed={checkFailed} />
+			<ModsPanel {pack} {canEdit} {plan} bind:selected={selectedMod} onversion={openVersion} onadd={() => (addOpen = true)} onpreview={openPreview} />
+			{#if selectedRow}
+				<ModDetail {pack} row={selectedRow} {canEdit} onversion={openVersion} onclose={() => (selectedMod = null)} />
+			{/if}
+		{:else if tab === 'revisions'}
+			<RevisionsPanel {pack} {canEdit} onrestore={restore} />
+		{:else}
+			<ExportPanel {pack} />
+		{/if}
+
 		<div class="top">
 			<Panel title={tm('detail.info.title')} icon={Boxes}>
 				<KeyValue items={infoItems} columns={2} />
@@ -390,24 +459,11 @@
 				{/if}
 			</Panel>
 		</div>
-
-		<Tabs {tabs} bind:active={tab} label={tm('detail.tabs.label')} />
-
-		{#if tab === 'mods'}
-			<ModsPanel {pack} {canEdit} bind:selected={selectedMod} onversion={openVersion} onadd={() => (addOpen = true)} onpreview={openPreview} />
-			{#if selectedRow}
-				<ModDetail {pack} row={selectedRow} {canEdit} onversion={openVersion} onclose={() => (selectedMod = null)} />
-			{/if}
-		{:else if tab === 'revisions'}
-			<RevisionsPanel {pack} {canEdit} onrestore={restore} />
-		{:else}
-			<ExportPanel {pack} />
-		{/if}
 	</div>
 
 	<VersionDialog bind:open={versionOpen} name={versionName} current={versionCurrent} branch={pack.branch} onpick={pickVersion} />
-	<AddModDialog bind:open={addOpen} packId={pack.id} branch={pack.branch} onpick={pickVersion} />
-	<PreviewDialog bind:open={previewOpen} {pack} {restoredFrom} onapplied={() => (selectedMod = null)} />
+	<AddModDialog bind:open={addOpen} packId={pack.id} branch={pack.branch} onadd={addMods} />
+	<PreviewDialog bind:open={previewOpen} {pack} {restoredFrom} onundo={restore} onapplied={() => (selectedMod = null)} />
 	<CreatePackDialog bind:open={duplicateOpen} copyFrom={pack.id} oncreated={(p) => goto(`/modpacks/${p.id}`)} />
 	<ServerControlDialog bind:open={restartOpen} mode="restart" />
 

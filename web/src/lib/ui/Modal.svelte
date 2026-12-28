@@ -89,7 +89,9 @@
 </dialog>
 
 <style>
-	.modal {
+	/* `dialog` : passe devant la marge que la page donne à ses éléments directs. */
+	dialog.modal {
+		margin: auto;
 		width: min(calc(100vw - 32px), var(--w));
 		max-height: calc(100vh - 48px);
 		background: transparent;
