@@ -371,7 +371,7 @@ dependencies = [
 
 [[package]]
 name = "fmm-probe"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "iced-x86",
  "libc",
@@ -381,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "fmm-server"
-version = "0.1.14"
+version = "0.1.15"
 dependencies = [
  "anyhow",
  "argon2",
