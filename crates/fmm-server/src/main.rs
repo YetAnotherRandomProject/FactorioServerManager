@@ -57,6 +57,8 @@ mod state;
 #[cfg(unix)]
 mod upgrade;
 #[cfg(unix)]
+mod surfaces;
+#[cfg(unix)]
 mod worldmap;
 
 #[cfg(unix)]

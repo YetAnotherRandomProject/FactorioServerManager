@@ -22,13 +22,18 @@
 
 <style>
 	img {
+		display: inline-block;
 		flex: none;
+		vertical-align: middle;
 		width: 20px;
 		height: 20px;
 	}
 
 	.chip {
 		flex: none;
+		display: inline-block;
+		vertical-align: middle;
+		margin-right: 4px;
 		max-width: 110px;
 		overflow: hidden;
 		text-overflow: ellipsis;

@@ -42,28 +42,19 @@ script.on_init(function()
     return v
   end })
 
+  -- Équipes des joueurs : leurs bâtiments et ceux de leurs alliés prennent la couleur amie.
   local teams = {}
   for _, p in pairs(game.players) do teams[p.force.name] = p.force end
   if not next(teams) then teams.player = game.forces.player end
 
-  -- Sans joueur, le jeu n'enregistre aucune exploration : on montre alors le terrain de départ.
-  local nobody = #game.players == 0
-
+  -- Interface d'administration : tout ce qui existe est dessiné, exploré ou non, caché ou non.
   local todo, total = {}, 0
   for _, s in pairs(game.surfaces) do
     local platform, planet = helpers and s.platform, helpers and s.planet
-    local hidden = not planet and not platform and s.name ~= "nauvis"
-    for _, f in pairs(teams) do
-      local ok, h = pcall(function() return f.get_surface_hidden(s) end)
-      if not (ok and h) then hidden = false end
-    end
+    local other = not planet and not platform and s.name ~= "nauvis"
     local chunks = {}
-    if not hidden then
-      for c in s.get_chunks() do
-        local seen = nobody or platform and true or false
-        for _, f in pairs(teams) do seen = seen or f.is_chunk_charted(s, c) end
-        if seen and s.is_chunk_generated(c) then chunks[#chunks + 1] = { c.x, c.y } end
-      end
+    for c in s.get_chunks() do
+      if s.is_chunk_generated(c) then chunks[#chunks + 1] = { c.x, c.y } end
     end
     local full = #chunks
     if full > MAX_CHUNKS then
@@ -72,8 +63,10 @@ script.on_init(function()
     end
     if full > 0 then
       total = total + #chunks
-      todo[#todo + 1] = { s = s, chunks = chunks, info = {
-        id = s.index, name = platform and platform.name or s.name, truncated = full > MAX_CHUNKS, unexplored = nobody,
+      -- Nom affiché en jeu, à traduire ; absent des anciennes versions.
+      local ok, title = pcall(function() return planet and planet.prototype.localised_name or other and s.localised_name or nil end)
+      todo[#todo + 1] = { s = s, chunks = chunks, info = { title = ok and title or nil,
+        id = s.index, name = platform and platform.name or s.name, truncated = full > MAX_CHUNKS,
         kind = platform and "platform" or (planet or s.name == "nauvis") and "planet" or "other" } }
     end
   end
@@ -114,7 +107,7 @@ script.on_init(function()
               local k = wild and v[1]
               if not wild then
                 k = v[3]
-                for _, t in pairs(teams) do if t == f or t.get_friend(f) then k = v[2] end end
+                for _, t in pairs(teams) do if t == f or t.get_friend(f) or w.info.kind == "other" and f.name ~= "enemy" then k = v[2] end end
               end
               if k then
                 local b = e.bounding_box

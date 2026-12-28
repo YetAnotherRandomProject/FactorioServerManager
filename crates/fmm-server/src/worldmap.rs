@@ -1,7 +1,7 @@
 //! Fond de carte d'une save : une copie récente est ouverte dans un Factorio à part, où un petit mod
 //! (`worldmap.lua`) lit les couleurs de carte de chaque surface. Les images sont ensuite découpées en
-//! carrés de 256 pixels, à plusieurs échelles. Ni la partie ni sa save ne sont touchées, et seules
-//! les zones explorées par les joueurs sont dessinées.
+//! carrés de 256 pixels, à plusieurs échelles. Ni la partie ni sa save ne sont touchées, et tout le
+//! terrain généré est dessiné, exploré ou non.
 
 use anyhow::{Context, Result, anyhow, bail};
 use axum::extract::{Path, State};
@@ -17,7 +17,7 @@ use std::io::BufRead;
 use crate::api::{ApiError, ApiResult, User};
 use crate::jobs::JobStatus;
 use crate::state::{App, SaveRec, now};
-use crate::{bench, headless, icons, modinfo, modtest, saves};
+use crate::{bench, headless, icons, modinfo, modtest, saves, surfaces};
 
 const LUA: &str = include_str!("worldmap.lua");
 const ICONS_LUA: &str = include_str!("worldmap-icons.lua");
@@ -34,7 +34,7 @@ const RETRY_S: u64 = 6 * 3600;
 /// Mémoire libre minimale pour ouvrir un second Factorio en fond.
 const MIN_FREE: u64 = 1 << 30;
 /// À augmenter quand le dessin change : les cartes plus anciennes sont refaites.
-const FORMAT: u32 = 2;
+const FORMAT: u32 = 3;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Surface {
@@ -45,9 +45,15 @@ pub struct Surface {
     /// Trop grande : seules les zones les plus proches du centre sont dessinées.
     #[serde(default)]
     pub truncated: bool,
-    /// Personne n'a encore joué : terrain de départ, exploré ou non.
-    #[serde(default)]
-    pub unexplored: bool,
+    /// Nom à traduire, tel que le jeu le donne.
+    #[serde(default, skip_serializing)]
+    pub title: Value,
+    /// Nom affiché, par langue ; absent : seul le nom technique est connu.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+    /// Titre du mod qui a créé la surface, s'il est connu.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     /// Limites en cases : x0, y0, x1, y1 (exclus).
     #[serde(default)]
     pub bounds: [i32; 4],
@@ -314,11 +320,19 @@ fn run(app: &App, save: &SaveRec, version: &str, job: u64) -> Result<()> {
         let _ = std::fs::remove_dir_all(&fresh);
         std::fs::create_dir_all(&fresh)?;
         let data = std::fs::File::open(work.join("script-output/fmm-map.txt")).context("résultat absent")?;
-        let surfaces = draw(std::io::BufReader::new(data), &fresh).inspect_err(|_| {
+        let mut surfaces = draw(std::io::BufReader::new(data), &fresh).inspect_err(|_| {
             let _ = std::fs::remove_dir_all(&fresh);
         })?;
         step(None, "Lecture des icônes");
-        let wanted = surfaces.iter().flat_map(|s| if s.kind == "planet" { vec![format!("planet/{}", s.name)] } else { icons::keys(&s.name) }).collect();
+        surfaces::describe(&mut surfaces, &specs, &mods, &saves::data_dir(&exe));
+        let wanted = surfaces
+            .iter()
+            .flat_map(|s| match s.kind.as_str() {
+                "planet" => vec![format!("planet/{}", s.name)],
+                "platform" => icons::keys(&s.name),
+                _ => s.labels.values().flat_map(|l| icons::keys(l)).collect(),
+            })
+            .collect();
         let origin = icons::Origin { mods, data: saves::data_dir(&exe), cache: app.cfg.cache_dir().join("icons"), version: version.into(), account: account(app) };
         let built = icons::build(&specs, &wanted, origin, &fresh.join("icons"))?;
         let map = Map { at: now(), game: version.into(), file, file_at, took: started.elapsed().as_secs(), surfaces, icons: built.icons, icons_issue: built.issue, format: FORMAT };

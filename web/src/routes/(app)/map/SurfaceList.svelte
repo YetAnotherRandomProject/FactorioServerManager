@@ -2,21 +2,21 @@
 <script lang="ts">
 	import { onMount, untrack } from 'svelte';
 	import { ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown, Globe, Map as MapIcon, Rocket, Search } from '@lucide/svelte';
-	import { t } from '#lib/i18n/index.ts';
+	import { i18n, t } from '#lib/i18n/index.ts';
 	import type { MapSurface } from '#lib/mock/map.svelte.ts';
 	import { IconButton, Select, TextInput } from '#lib/ui/index.ts';
 	import SurfaceIcon from './SurfaceIcon.svelte';
-	import { GROUP_RULES, groupItems, matches, planetGroups, toItem, type GroupRule, type SurfaceGroup } from './surfaces.ts';
+	import { GROUP_RULES, groupItems, matches, otherGroups, planetGroups, toItem, type GroupRule, type SurfaceGroup, type SurfaceTab } from './surfaces.ts';
 
 	interface Props {
 		surfaces: MapSurface[];
-		ships: boolean;
+		tab: SurfaceTab;
 		selected: number;
 		iconUrl: (key: string) => string | null;
 		onselect: (id: number) => void;
 	}
 
-	let { surfaces, ships, selected, iconUrl, onselect }: Props = $props();
+	let { surfaces, tab, selected, iconUrl, onselect }: Props = $props();
 
 	const KEY = 'fmm.map.group';
 	const saved = localStorage.getItem(KEY) as GroupRule | null;
@@ -31,9 +31,10 @@
 	/** Groupes repliés ou dépliés à la main. */
 	let closed = $state<Record<string, boolean>>({});
 
-	const items = $derived(surfaces.map(toItem));
+	const ships = $derived(tab === 'ships');
+	const items = $derived(surfaces.map((s) => toItem(s, i18n.locale)));
 	const found = $derived(query.trim() ? items.filter((i) => matches(i, query.trim())) : items);
-	const groups = $derived(ships ? groupItems(found, rule) : planetGroups(found));
+	const groups = $derived(ships ? groupItems(found, rule) : tab === 'others' ? otherGroups(found) : planetGroups(found));
 	const named = $derived(groups.filter((g) => g.label !== null));
 	const allClosed = $derived(named.length > 0 && named.every(isClosed));
 	/** Une recherche montre toujours ses résultats. */
@@ -65,7 +66,7 @@
 			</div>
 		{/if}
 	</div>
-	<nav bind:this={list} aria-label={t(ships ? 'carte.ships' : 'carte.planets')}>
+	<nav bind:this={list} aria-label={t(`carte.${tab}`)}>
 		{#each groups as group (group.key)}
 			{#if group.label !== null || named.length > 0}
 				{#if group.label !== null}
@@ -76,7 +77,7 @@
 						<span class="name">{group.label}</span>
 						<span class="count">{group.items.length}</span>
 					</button>
-				{:else if ships}
+				{:else}
 					<div class="group rest">{t('carte.group.rest')}<span class="count">{group.items.length}</span></div>
 				{/if}
 			{/if}
@@ -92,11 +93,15 @@
 								{:else}
 									<Icon size={14} aria-hidden="true" />
 								{/if}
-								{#each item.icons.slice(0, 4) as icon, i (i)}
-									<!-- Sans texte, le libellé reprend déjà le nom des icônes. -->
-									{#if item.text || iconUrl(icon.key)}<SurfaceIcon {icon} url={iconUrl} />{/if}
-								{/each}
-								<span class="name">{item.label}</span>
+								<span class="name">
+									{#if item.text}
+										{#each item.parts as part, i (i)}{#if typeof part === 'string'}{part}{:else}<SurfaceIcon icon={part} url={iconUrl} />{/if}{/each}
+									{:else}
+										<!-- Rien que des icônes : leur nom aide à s'y retrouver. -->
+										{#each item.icons as icon, i (i)}{#if iconUrl(icon.key)}<SurfaceIcon {icon} url={iconUrl} />{/if}{/each}
+										{item.label}
+									{/if}
+								</span>
 							</button>
 						</li>
 					{/each}

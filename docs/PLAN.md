@@ -1036,10 +1036,11 @@ Il n'y a **pas de copies de sauvegarde globales** ni d'écran dédié. On s'appu
   que les fichiers qui portent un nom de copie. Une panne est réessayée au bout d'une heure.
 - **Carte** (`worldmap.rs`, `worldmap.lua`) : une copie récente est ouverte dans un Factorio à part, où un mod
   jetable lit la couleur de carte de chaque case et bâtiment, surface par surface (planètes moddées et
-  plateformes comprises). Seules les zones explorées sont dessinées, en images de 256 pixels à plusieurs
+  plateformes comprises). Tout le terrain généré est dessiné, exploré ou non, en images de 256 pixels à plusieurs
   échelles. Page ouverte, la carte se redessine après une nouvelle sauvegarde, au plus toutes les 5 minutes
   et 5 % du temps. Les joueurs n'y figurent pas encore.
-  Deux onglets, planètes et vaisseaux, avec une liste latérale : recherche, groupes repliables, vaisseaux
+  Trois onglets, planètes, vaisseaux et autres surfaces de mods (`surfaces.rs` : nom affiché traduit, mod
+  d'origine déduit, surfaces cachées comprises), avec une liste latérale : recherche, groupes repliables, vaisseaux
   regroupés par première icône, premier mot du nom, ou l'une puis l'autre (`map/surfaces.ts`).
   Les icônes des noms (`icons.rs`) sont composées depuis les zips des mods ; celles du jeu, absentes du
   headless, sont lues par morceaux dans l'archive complète de factorio.com (`gamefiles.rs`, compte relié),

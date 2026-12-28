@@ -1,7 +1,7 @@
 -- Étape de données du mod jetable de la carte : écrit dans le journal l'icône finale de chaque
 -- prototype, une fois tous les autres mods passés. Lu par icons.rs :
 --   fmm-icon <tab> catégorie <tab> nom <tab> chemin|taille|échelle|dx|dy|r|g|b|a;…
-local EXPECTED = { technology = 256, achievement = 128, ["item-group"] = 128 }
+local EXPECTED = { technology = 256, achievement = 128, ["item-group"] = 128, shortcut = 32 }
 
 local function layers(p, category)
   local list = p.icons or p.icon and { { icon = p.icon, icon_size = p.icon_size } }
@@ -32,6 +32,21 @@ local function product(p)
       if q then return layers(q, category) end
     end
   end
+end
+
+-- Images libres (« [img=nom] ») : seulement les carrées, prises au début de leur fichier.
+for name, p in pairs(data.raw.sprite or {}) do
+  local ok, found = pcall(function()
+    local out = {}
+    for _, l in ipairs(p.layers or { p }) do
+      local w, h = l.width, l.height
+      if type(l.size) == "table" then w, h = l.size[1], l.size[2] elseif l.size then w, h = l.size, l.size end
+      if not l.filename or not w or w ~= h or (l.x or 0) ~= 0 or (l.y or 0) ~= 0 or l.position then return end
+      out[#out + 1] = { icon = l.filename, icon_size = w, scale = l.scale, shift = l.shift, tint = l.tint }
+    end
+    return layers({ icons = out }, "sprite")
+  end)
+  if ok and found then log("fmm-icon\tsprite\t" .. name .. "\t" .. found) end
 end
 
 for category, kinds in pairs(defines.prototypes or {}) do

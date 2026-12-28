@@ -1,8 +1,8 @@
 <!-- Carte d'une save : un onglet par planète ou plateforme, redessinée après les sauvegardes. -->
 <script lang="ts">
-	import { Globe, Map as MapIcon, RefreshCw, Rocket } from '@lucide/svelte';
+	import { Globe, Layers, Map as MapIcon, RefreshCw, Rocket } from '@lucide/svelte';
 	import { clock } from '#lib/clock.svelte.ts';
-	import { formatDate, formatRelative, t } from '#lib/i18n/index.ts';
+	import { formatDate, formatRelative, i18n, t } from '#lib/i18n/index.ts';
 	import { server } from '#lib/mock/instance.svelte.ts';
 	import { worldMap, type MapStatus } from '#lib/mock/map.svelte.ts';
 	import { saves } from '#lib/mock/saves.svelte.ts';
@@ -10,7 +10,7 @@
 	import { Alert, Button, EmptyState, PageHeader, Panel, ProgressBar, Select, Spinner, Tabs, Toggle } from '#lib/ui/index.ts';
 	import MapView from './MapView.svelte';
 	import SurfaceList from './SurfaceList.svelte';
-	import { toItem } from './surfaces.ts';
+	import { toItem, type SurfaceTab } from './surfaces.ts';
 
 	const AUTO_MS = 30_000;
 
@@ -21,26 +21,30 @@
 	const status = $derived(read?.id === saveId ? read.status : null);
 	let error = $state<string | null>(null);
 	let starting = $state(false);
-	let tab = $state<'planets' | 'ships'>('planets');
+	let tab = $state<SurfaceTab>('planets');
 	/** Dernière surface choisie dans chaque onglet. */
-	let picked = $state<{ planets: number | null; ships: number | null }>({ planets: null, ships: null });
+	let picked = $state<Record<SurfaceTab, number | null>>({ planets: null, ships: null, others: null });
 
 	const map = $derived(status?.map ?? null);
-	const planets = $derived((map?.surfaces ?? []).filter((s) => s.kind !== 'platform'));
-	const ships = $derived((map?.surfaces ?? []).filter((s) => s.kind === 'platform'));
+	const lists = $derived({
+		planets: (map?.surfaces ?? []).filter((s) => s.kind === 'planet'),
+		ships: (map?.surfaces ?? []).filter((s) => s.kind === 'platform'),
+		others: (map?.surfaces ?? []).filter((s) => s.kind === 'other')
+	});
 	/** L'onglet demandé, sauf s'il est vide pour cette save. */
-	const shown = $derived(tab === 'ships' ? (ships.length ? 'ships' : 'planets') : planets.length ? 'planets' : 'ships');
-	const listed = $derived(shown === 'ships' ? ships : planets);
+	const shown = $derived(([tab, 'planets', 'ships', 'others'] as const).find((k) => lists[k].length) ?? 'planets');
+	const listed = $derived(lists[shown]);
 	const surface = $derived(listed.find((s) => s.id === picked[shown]) ?? listed[0]);
 
 	const tabs = $derived([
-		{ id: 'planets', label: t('carte.planets'), icon: Globe, badge: planets.length },
-		{ id: 'ships', label: t('carte.ships'), icon: Rocket, badge: ships.length, disabled: ships.length === 0 }
+		{ id: 'planets', label: t('carte.planets'), icon: Globe, badge: lists.planets.length },
+		{ id: 'ships', label: t('carte.ships'), icon: Rocket, badge: lists.ships.length, disabled: lists.ships.length === 0 },
+		...(lists.others.length ? [{ id: 'others', label: t('carte.others'), icon: Layers, badge: lists.others.length }] : [])
 	]);
 
 	/** Rouvre la dernière surface vue dans cet onglet. */
 	function openTab(next: string) {
-		tab = next === 'ships' ? 'ships' : 'planets';
+		tab = next as SurfaceTab;
 	}
 	const text = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -125,14 +129,13 @@
 	{#if !saveId}
 		<Panel><EmptyState icon={MapIcon} title={t('carte.noSave')} /></Panel>
 	{:else if map && surface}
-		{#if surface.unexplored}<Alert kind="info" compact>{t('carte.unexplored')}</Alert>{/if}
 		{#if map.icons_issue}<Alert kind="info" compact>{t(map.icons_issue === 'account' ? 'carte.iconsAccount' : 'carte.iconsOffline')}</Alert>{/if}
 		{#if surface.truncated}<Alert kind="warn" compact>{t('carte.truncated')}</Alert>{/if}
 		<Panel inset>
 			<Tabs {tabs} bind:active={() => shown, openTab} label={t('carte.surfaces')} />
 			<div class="split">
-				{#key `${saveId}/${shown}`}<SurfaceList surfaces={listed} ships={shown === 'ships'} selected={surface.id} iconUrl={(key) => (map ? worldMap.iconUrl(saveId, map, key) : null)} onselect={(id) => (picked[shown] = id)} />{/key}
-				{#key `${saveId}/${surface.id}`}<MapView {saveId} {surface} name={toItem(surface).label} />{/key}
+				{#key `${saveId}/${shown}`}<SurfaceList surfaces={listed} tab={shown} selected={surface.id} iconUrl={(key) => (map ? worldMap.iconUrl(saveId, map, key) : null)} onselect={(id) => (picked[shown] = id)} />{/key}
+				{#key `${saveId}/${surface.id}`}<MapView {saveId} {surface} name={toItem(surface, i18n.locale).label} />{/key}
 			</div>
 		</Panel>
 		<p class="dim small">{t('carte.info', { date: formatDate(map.file_at * 1000), when: formatRelative(map.file_at * 1000, clock.now), version: map.game })} {t('carte.auto')}</p>

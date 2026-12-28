@@ -11,9 +11,11 @@ export interface MapSurface {
 	id: number;
 	name: string;
 	kind: 'planet' | 'platform' | 'other';
+	/** Nom affiché en jeu, par langue ; absent : seul le nom technique est connu. */
+	labels?: Record<string, string>;
+	/** Titre du mod qui a créé la surface, s'il est connu. */
+	origin?: string;
 	truncated: boolean;
-	/** Personne n'a encore joué : terrain de départ. */
-	unexplored: boolean;
 	/** x0, y0, x1, y1, en cases. */
 	bounds: [number, number, number, number];
 	/** Images par échelle : « x_y » → empreinte du contenu. */
@@ -48,6 +50,7 @@ const PALETTES: Record<number, [number, string][]> = {
 	2: [[0.38, '#ff8d3a'], [0.45, '#96341a'], [0.7, '#2f2f2f'], [1, '#3a3734']]
 };
 
+const DEMO_LABS = ['margaux', 'theo', 'lucie'];
 const DEMO_SHIPS = ['Science 1', 'Science 2', 'Science 3', 'Cargo Vulcanus', 'Cargo Gleba', '[item=calcite] Calcite nord', '[item=calcite] Calcite sud', '[item=tungsten-plate] Retour', 'Éclaireur'];
 
 /** Bruit doux et répétable. */
@@ -72,7 +75,7 @@ function demoSurface(id: number, name: string, kind: MapSurface['kind'], half: n
 	const n = Math.ceil(half / TILE_SIDE);
 	const level: Record<string, string> = {};
 	for (let y = -n; y < n; y++) for (let x = -n; x < n; x++) level[`${x}_${y}`] = 'demo';
-	return { id, name, kind, truncated: false, unexplored: false, bounds: [-half, -half, half, half], levels: [level] };
+	return { id, name, kind, truncated: false, bounds: [-half, -half, half, half], levels: [level] };
 }
 
 class WorldMap {
@@ -81,7 +84,7 @@ class WorldMap {
 	#background = true;
 
 	async status(_saveId: string): Promise<MapStatus> {
-		const surfaces = [demoSurface(1, 'nauvis', 'planet', 512), demoSurface(2, 'vulcanus', 'planet', 256), ...DEMO_SHIPS.map((name, i) => demoSurface(10 + i, name, 'platform', 64))];
+		const surfaces = [demoSurface(1, 'nauvis', 'planet', 512), demoSurface(2, 'vulcanus', 'planet', 256), ...DEMO_SHIPS.map((name, i) => demoSurface(10 + i, name, 'platform', 64)), ...DEMO_LABS.map((name, i) => ({ ...demoSurface(30 + i, `bpsb-lab-p-${name}`, 'other', 64), labels: { en: name }, origin: 'Blueprint Sandboxes' })), demoSurface(40, 'factory-floor-1', 'other', 64), demoSurface(41, 'factory-floor-2', 'other', 64)];
 		const map: SaveMap = { at: this.#at, game: '2.1.25', file: '_autosave2.zip', file_at: this.#at - 40, took: 12, surfaces, icons: {}, icons_issue: '' };
 		return { running: false, progress: null, message: '', error: null, map, background: this.#background };
 	}

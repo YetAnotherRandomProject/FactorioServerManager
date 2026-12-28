@@ -18,7 +18,7 @@ const MAX_BYTES: u64 = 8 << 20;
 const RETRY: Duration = Duration::from_secs(30 * 86_400);
 const WIKI: &str = "https://wiki.factorio.com/images/";
 /// Contenus fournis avec le jeu.
-const GAME: [&str; 6] = ["base", "core", "space-age", "quality", "elevated-rails", "recycler"];
+pub const GAME: [&str; 6] = ["base", "core", "space-age", "quality", "elevated-rails", "recycler"];
 
 /// Icônes d'un nom, sous la forme « item/iron-plate » (même règle que `surfaces.ts`).
 pub fn keys(name: &str) -> Vec<String> {
@@ -28,7 +28,7 @@ pub fn keys(name: &str) -> Vec<String> {
             let (tag, _) = part.split_once(']')?;
             let (kind, value) = tag.split_once('=')?;
             let value = value.split(',').next()?;
-            let (kind, value) = if kind == "img" { value.split_once(['/', '.'])? } else { (kind, value) };
+            let (kind, value) = if kind == "img" { value.split_once(['/', '.']).unwrap_or(("sprite", value)) } else { (kind, value) };
             let plain = !kind.is_empty() && kind.bytes().all(|b| b.is_ascii_lowercase() || b == b'-');
             (plain && !value.is_empty() && !["color", "font"].contains(&kind)).then(|| format!("{kind}/{value}"))
         })
@@ -57,6 +57,11 @@ impl Specs {
             self.0.insert(format!("{category}/{name}"), layers.to_string());
         }
         true
+    }
+
+    /// Mod qui fournit la première image d'une icône.
+    pub fn owner(&self, key: &str) -> Option<String> {
+        split_path(&self.layers(key)?.first()?.path).map(|p| p.0.to_string())
     }
 
     fn layers(&self, key: &str) -> Option<Vec<Layer>> {
@@ -448,7 +453,7 @@ mod tests {
 
     #[test]
     fn reads_names_and_specs() {
-        assert_eq!(keys("[color=red]A[/color] [item=iron-plate,quality=rare] [img=item/zz.b] [img=fluid.steam] [x [virtual-signal=signal-A]"), ["item/iron-plate", "item/zz.b", "fluid/steam", "virtual-signal/signal-A"]);
+        assert_eq!(keys("[color=red]A[/color] [item=iron-plate,quality=rare] [img=item/zz.b] [img=fluid.steam] [img=zz-libre] [x [virtual-signal=signal-A]"), ["item/iron-plate", "item/zz.b", "fluid/steam", "sprite/zz-libre", "virtual-signal/signal-A"]);
         let mut s = Specs::default();
         assert!(s.take(" 1.2 Script @__fmm-map__/data-final-fixes.lua:9: fmm-icon\tspace-location\tzz\t__m__/a//b.png|64|0.5|1|-2|1|1|1|0.5;__base__/c.png|32|1|0|0|1|1|1|1"));
         assert!(!s.take("autre ligne"));
