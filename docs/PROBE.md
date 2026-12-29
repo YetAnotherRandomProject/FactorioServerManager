@@ -95,8 +95,8 @@ Mêmes clés que l'event Lua : `player_index`, `entity`, `surface_index`, `force
 `player` est l'index Lua (à partir de 1). « Vérifié » : déclenché sur un serveur de test
 (commandes Lua et console) et données contrôlées. Les events joueur demandent un vrai client
 connecté. Un hook d'entrée signale un appel de la fonction : les sorties anticipées connues sont
-reproduites dans le détour (entité déjà morte, force inchangée, joueur déjà retiré, silo sans
-fusée), d'autres peuvent subsister.
+reproduites dans le détour (entité déjà morte, technologie déjà recherchée, force inchangée,
+joueur déjà retiré, silo sans fusée), d'autres peuvent subsister.
 
 Couverture event par event et ce qui reste : [PROBE-EVENTS.md](PROBE-EVENTS.md).
 

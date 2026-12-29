@@ -49,6 +49,11 @@ struct Layout {
     /// (`Technology::setResearchedAndApply`, `LuaForce::luaReadName`).
     tech_prototype: usize,
     tech_force: usize,
+    /// `Technology` : nombre de niveaux recherchés `u32` ; son prototype : `level` et `max_level`
+    /// `u32` (`Technology::setResearchedAndApply`, `LuaTechnology::luaReadResearched`).
+    tech_levels_done: usize,
+    tech_level: usize,
+    tech_max_level: usize,
     force_name: usize,
     /// `Map` : tick `u64` (`LuaGameScript::luaReadTick`).
     map_tick: usize,
@@ -81,6 +86,9 @@ const LAYOUT_2_1_25: Layout = Layout {
     proto_name: 0x8,
     tech_prototype: 0x0,
     tech_force: 0x8,
+    tech_levels_done: 0x1c,
+    tech_level: 0x1cc,
+    tech_max_level: 0x1d0,
     force_name: 0x28,
     map_tick: 0x190,
     map_forces: 0x3c8,
@@ -394,6 +402,21 @@ fn push_technology(f: &mut Vec<(&'static str, Val)>, tech: usize, l: &Layout) {
     }
 }
 
+/// Sortie anticipée de `Technology::setResearchedAndApply` : tous les niveaux sont déjà recherchés
+/// (jamais vrai pour une technologie infinie, dont `max_level` vaut `u32::MAX`).
+fn already_researched(tech: usize, l: &Layout) -> bool {
+    if tech == 0 {
+        return false;
+    }
+    let proto: usize = unsafe { read(tech, l.tech_prototype) };
+    if proto == 0 {
+        return false;
+    }
+    let (done, level, max): (u32, u32, u32) =
+        unsafe { (read(tech, l.tech_levels_done), read(proto, l.tech_level), read(proto, l.tech_max_level)) };
+    done >= max.wrapping_sub(level).wrapping_add(1)
+}
+
 fn on_call(i: usize, a: [usize; 4]) {
     let Some(tx) = TX.get() else { return };
     if i >= SPECIAL0 && SPECIALS[i - SPECIAL0].2 == Special::Tick {
@@ -546,7 +569,9 @@ fn special(kind: Special, a: [usize; 4], at: Instant, l: &Layout) -> Option<Vec<
         Special::ResearchStarted => push_technology(&mut f, a[1], l),
         Special::ResearchFinished => {
             // a1 = researched : faux pour une recherche annulée par script (« reversed »).
-            if a[1] & 0xff == 0 {
+            // Déjà recherchée : le jeu ne fait rien. Des mods réaffectent `researched = true` en
+            // boucle (Foliax, toutes les 20 s).
+            if a[1] & 0xff == 0 || already_researched(a[0], l) {
                 return None;
             }
             push_technology(&mut f, a[0], l);
