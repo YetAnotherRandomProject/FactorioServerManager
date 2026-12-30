@@ -459,6 +459,7 @@ async function refreshSaves(): Promise<void> {
 	fill(core.SAVES, $state.snapshot(saves.list) as Save[]);
 	fill(core.PACKS, $state.snapshot(saves.packs) as Pack[]);
 	packStore.packs = saves.packs;
+	packStore.settleProposals();
 	liveData.tick++;
 	saves.rows = list.flatMap((s) => s.mods.filter((m) => m.status !== 'builtin').map((m) => toRow(s, m, downloading(s.id))));
 	type Detail = { autosaves: ApiAutosave[]; mod_settings: { size: number; sha1: string; at: number; source: 'upload' | 'save' } | null };
@@ -2053,6 +2054,7 @@ export async function checkUpdates(): Promise<number> {
 	}));
 	const fresh = list.filter((p) => !packStore.proposals.some((x) => x.packId === p.packId && x.name === p.name && x.toVersion === p.toVersion)).length;
 	packStore.proposals = list;
+	packStore.settleProposals();
 	packStore.lastCheckAt = checked_at * 1000;
 	return fresh;
 }
@@ -2082,8 +2084,9 @@ function wirePacks(): void {
 		const mods = [...builtins, ...after.map((m) => ({ name: m.name, version: m.version, enabled: m.enabled, ...(known.has(m.name) ? {} : { pinned: m.pinned }) }))];
 		if (!(await putSaveMods(saveId, mods))) throw new Error('apply.failed');
 		packStore.discardDraft(id);
-		await packStore.loadHistory(id);
-		await refreshRepo();
+		// Les mods sont enregistrés : une relecture ratée ne fait pas échouer l'application.
+		await packStore.loadHistory(id).catch(report);
+		await refreshRepo().catch(report);
 		return packStore.get(id)?.revision ?? 1;
 	};
 	packStore.check = (id, mods, options = {}) =>

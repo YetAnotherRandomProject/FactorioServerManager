@@ -104,10 +104,12 @@
 		});
 	});
 
-	/* Recalculé à l'ouverture et à chaque correction faite d'ici. */
+	/* Recalculé à l'ouverture et à chaque correction faite d'ici, pas pendant l'application (le brouillon s'y vide). */
 	const draftKey = $derived(open ? listKey(packs.draftOf(pack.id)) + packs.checkTick : null);
 	$effect(() => {
-		if (draftKey !== null) untrack(() => void load());
+		if (draftKey !== null) untrack(() => {
+			if (!applying) void load();
+		});
 	});
 
 	async function fixAll() {
@@ -139,7 +141,9 @@
 	const timeInvalid = $derived(restart === 'at' && !/^([01]\d|2[0-3]):[0-5]\d$/.test(restartAt.trim()));
 	// Un retour en arrière reste possible même si l'ancien état avait des problèmes.
 	const blockingIssues = $derived(restoredFrom ? 0 : issues.filter(blocks).length);
-	const blocking = $derived((preview && !preview.changes.length ? 1 : 0) + blockingIssues + unacked + (timeInvalid ? 1 : 0));
+	const blocking = $derived(blockingIssues + unacked + (timeInvalid ? 1 : 0));
+	/** Rien à appliquer : le bouton est grisé, sans compter comme un point bloquant (l'encart l'explique). */
+	const unchanged = $derived(!!preview && !preview.changes.length);
 	const downloadTotal = $derived(preview?.downloads.reduce((n, d) => n + d.size, 0) ?? 0);
 	const job = $derived(applying ? jobs.items.find((j) => j.kind === 'apply_changes' && j.target === pack.name && j.status === 'running') : undefined);
 
@@ -161,7 +165,7 @@
 	}
 
 	async function apply() {
-		if (!preview || blocking) return;
+		if (!preview || unchanged || blocking) return;
 		applying = true;
 		const previous = pack.revision;
 		try {
@@ -191,10 +195,10 @@
 		} catch (error) {
 			if (error instanceof StaleError) {
 				toast.error(t('common.errors.preview.stale'));
-				void load();
 			} else {
 				toast.error(tm('preview.failed'));
 			}
+			void load();
 		} finally {
 			applying = false;
 		}
@@ -378,7 +382,7 @@
 			<span class="blocking"><CircleAlert size={14} aria-hidden="true" />{tm('preview.blocking', { count: blocking })}</span>
 		{/if}
 		<Button onclick={() => (open = false)} disabled={applying}>{t('common.actions.cancel')}</Button>
-		<Button variant={restoredFrom ? 'primary' : 'confirm'} icon={restoredFrom ? RotateCcw : ListChecks} loading={applying} disabled={!preview || loading || blocking > 0} onclick={apply}>
+		<Button variant={restoredFrom ? 'primary' : 'confirm'} icon={restoredFrom ? RotateCcw : ListChecks} loading={applying} disabled={!preview || loading || unchanged || blocking > 0} onclick={apply}>
 			{restoredFrom ? tm('preview.applyRestore', { revision: restoredFrom }) : tm('preview.apply', { revision: (preview?.baseRevision ?? pack.revision) + 1 })}
 		</Button>
 	{/snippet}

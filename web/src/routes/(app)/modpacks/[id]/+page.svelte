@@ -248,6 +248,11 @@
 		}
 		if (dirty) toast.warn(tm('revisions.draftReplaced'));
 		packs.setDraft(pack.id, snapshot);
+		if (!packs.isDirty(pack.id)) {
+			packs.discardDraft(pack.id);
+			toast.info(tm('preview.noChange'));
+			return;
+		}
 		restoredFrom = revision;
 		previewOpen = true;
 	}
@@ -255,6 +260,10 @@
 	function prepareAll() {
 		if (!pack) return;
 		const count = packs.prepareFromProposals(pack.id, proposals.map((p) => p.id));
+		if (!count) {
+			toast.warn(tm('detail.prepareNone'));
+			return;
+		}
 		tab = 'mods';
 		toast.info(tm('detail.prepared', { count }));
 		openPreview();

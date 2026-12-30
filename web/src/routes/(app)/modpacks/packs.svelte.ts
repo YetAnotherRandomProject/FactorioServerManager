@@ -258,7 +258,7 @@ class PackStore {
 	/** Charge l'historique du pack (déjà en mémoire dans la maquette). */
 	async loadHistory(_id: string): Promise<void> {}
 
-	/** Prépare le brouillon à partir de propositions de la nuit (écran Mises à jour). */
+	/** Prépare le brouillon à partir de propositions de la nuit (écran Mises à jour) ; 0 s'il n'y a rien à changer. */
 	prepareFromProposals(id: string, proposalIds: number[]): number {
 		const chosen = this.proposals.filter((p) => p.packId === id && p.status === 'open' && proposalIds.includes(p.id));
 		this.editDraft(id, (mods) =>
@@ -269,6 +269,11 @@ class PackStore {
 				return { ...m, version: p.toVersion, sha1: option?.sha1 ?? m.sha1 };
 			})
 		);
+		// Versions déjà en place : rien à appliquer.
+		if (!this.isDirty(id)) {
+			this.discardDraft(id);
+			return 0;
+		}
 		return chosen.length;
 	}
 
@@ -466,11 +471,7 @@ class PackStore {
 		this.applied = { ...this.applied, [id]: { revision: pack.revision, previous, at: Date.now() } };
 		this.discardDraft(id);
 
-		for (const p of this.proposals.filter((x) => x.packId === id && x.status === 'open')) {
-			const entry = snapshot.find((m) => m.name === p.name);
-			if (entry?.version === p.toVersion) p.status = 'applied';
-			else if (!entry || entry.version !== p.fromVersion) p.status = 'obsolete';
-		}
+		this.settleProposals();
 
 		if (options.restoredFrom) {
 			audit.record('pack.restore', { kind: 'pack', id: pack.name }, { revision: String(pack.revision), from: String(options.restoredFrom) });
@@ -496,6 +497,20 @@ class PackStore {
 	}
 
 	/* ---------------------------------------------------------- propositions */
+
+	/**
+	 * Accorde les propositions avec les mods enregistrés : appliquées, dépassées, ou de nouveau
+	 * ouvertes après un retour à l'ancienne version. Les propositions ignorées le restent.
+	 */
+	settleProposals(): void {
+		for (const p of this.proposals) {
+			const pack = this.get(p.packId);
+			if (!pack || p.status === 'dismissed') continue;
+			const version = pack.mods.find((m) => m.name === p.name)?.version;
+			const status = version === p.toVersion ? 'applied' : version === p.fromVersion ? 'open' : p.status === 'applied' ? 'applied' : 'obsolete';
+			if (p.status !== status) p.status = status;
+		}
+	}
 
 	dismiss(id: number): void {
 		const p = this.proposals.find((x) => x.id === id);
